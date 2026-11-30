@@ -71,39 +71,61 @@ if (H.isWriteTool(inp.toolName)) {
   H.allow();
 }
 
-if (H.isShellTool(inp.toolName)) {
-  // シェル経由の apply_patch（heredoc / argv 連結）で切り出した対象ファイルも検査する。
-  // コマンド文字列からの宛先抽出ではパッチの対象ファイルを拾えないため、ここが無いと素通りする。
-  if (inp.patch) checkTargets(inp.filePaths, 'シェル経由 apply_patch の書込対象');
-  const cmd = inp.command || '';
-  if (!cmd.trim()) H.allow();
+function legacyCandidates(cmd) {
   const candidates = [];
+  // 2-1 是正（2026-08-23）— **動詞をコマンド位置に限る。**
+  //   従来は \bcp\b のように文字列中のどこでも拾っていたため、
+  //   echo "mkdir /etc/..." のような**読み取りだけのコマンドで発火していた**（実測）。
+  //   本セッションでは、この検査を回すコマンド自体がブロックされた。
+  //   コマンド位置＝行頭・; ・| ・&& ・|| ・( の直後（前置の env 代入や sudo は許す）。
+  //   引用符の中は直前が引用符になるためコマンド位置にならず、拾わなくなる。
+  const CMD_POS = '(?:^|[\\n;|&(]|\\|\\||&&)\\s*(?:sudo\\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=[^\\s]*\\s+)*';
+  const verbAtCommandPosition = (verb) => new RegExp(CMD_POS + '(' + verb + ')\\b([^;|&]*)', 'g');
+
   const redir = /(?:^|[\s;|&])(?:\d*>>?|&>)\s*("?)([^\s"'|;&]+)\1/g;
   let m;
   while ((m = redir.exec(cmd)) !== null) candidates.push(m[2]);
   const teeRe = /\btee\s+(?:-a\s+)?("?)([^\s"'|;&]+)\1/g;
   while ((m = teeRe.exec(cmd)) !== null) candidates.push(m[2]);
   for (const verb of ['cp', 'mv', 'install', 'rsync']) {
-    const re = new RegExp('\\b' + verb + '\\b([^;|&]*)', 'g');
+    const re = verbAtCommandPosition(verb);
     while ((m = re.exec(cmd)) !== null) {
-      const args = m[1].trim().split(/\s+/).filter((a) => a && !a.startsWith('-'));
+      const args = m[2].trim().split(/\s+/).filter((a) => a && !a.startsWith('-'));
       if (args.length >= 2) candidates.push(args[args.length - 1]);
     }
   }
   for (const verb of ['rm', 'rmdir', 'shred', 'unlink']) {
-    const re = new RegExp('\\b' + verb + '\\b([^;|&]*)', 'g');
+    const re = verbAtCommandPosition(verb);
     while ((m = re.exec(cmd)) !== null) {
-      const args = m[1].trim().split(/\s+/).filter((a) => a && !a.startsWith('-'));
+      const args = m[2].trim().split(/\s+/).filter((a) => a && !a.startsWith('-'));
       for (const a of args) candidates.push(a);
     }
   }
   for (const verb of ['mkdir', 'touch']) {
-    const re = new RegExp('\\b' + verb + '\\b([^;|&]*)', 'g');
+    const re = verbAtCommandPosition(verb);
     while ((m = re.exec(cmd)) !== null) {
-      const args = m[1].trim().split(/\s+/).filter((a) => a && !a.startsWith('-'));
+      const args = m[2].trim().split(/\s+/).filter((a) => a && !a.startsWith('-'));
       for (const a of args) candidates.push(a);
     }
   }
+  return candidates;
+}
+
+if (H.isShellTool(inp.toolName)) {
+  // シェル経由の apply_patch（heredoc / argv 連結）で切り出した対象ファイルも検査する。
+  // コマンド文字列からの宛先抽出ではパッチの対象ファイルを拾えないため、ここが無いと素通りする。
+  if (inp.patch) checkTargets(inp.filePaths, 'シェル経由 apply_patch の書込対象');
+  const cmd = inp.command || '';
+  if (!cmd.trim()) H.allow();
+  // #295: hooklib の字句解析で「実行される単語」から書込先を取り出す。
+  //   従来の抽出（下の legacyCandidates）はリダイレクト記号を文字列のどこでも拾うため、
+  //   `echo "x > /etc/foo"` のような引用符の中でも発火していた。解析できない入力だけ従来の抽出に戻す。
+  // #294: PowerShell の書込系コマンドレット（Set-Content / Out-File / Remove-Item / Copy-Item 等）も拾う。
+  const PS = H.isPowerShellTool(inp.toolName);
+  const parsed = H.tryParseShell(cmd, { powershell: PS });
+  const raw = parsed ? H.shellWriteTargetsParsed(parsed, PS) : legacyCandidates(cmd);
+  // deny() は最初の1件で打ち切られるので、重い方（システム領域）を先に並べる（checkTargets と同じ理由）
+  const candidates = raw.filter((c) => c && H.isSystemPath(c)).concat(raw.filter((c) => !(c && H.isSystemPath(c))));
   for (let c of candidates) {
     if (!c) continue;
     if (H.isNullish(c)) continue;

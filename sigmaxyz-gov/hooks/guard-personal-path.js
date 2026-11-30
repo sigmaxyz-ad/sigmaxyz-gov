@@ -24,7 +24,7 @@ if (!H.isShellTool(inp.toolName) && H.isExcludedPath('personal-path', (inp.fileP
 // シェル経由の apply_patch では、切り出した追加行も検査対象に含める（コマンド側からは見えないため）。
 const text = H.isShellTool(inp.toolName)
   ? [
-      H.bashHasRealWrite(inp.command || '') ? (inp.command || '') : '',
+      H.bashHasRealWrite(inp.command || '', { powershell: H.isPowerShellTool(inp.toolName) }) ? (inp.command || '') : '',
       inp.patch ? (inp.content || '') : '',
     ].filter(Boolean).join('\n')
   : (inp.content || '');

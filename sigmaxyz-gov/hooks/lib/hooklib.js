@@ -19,8 +19,14 @@ const path = require('path');
 // 各ガードにツール名を直書きすると、配線は当たっているのに中身を検査しない「静かな空振り」になる
 // （#119: Codex の apply_patch が WRITE 系ガード全部を素通りしていた）。判定は必ずこの表を通す。
 // 対応表の正本: dist-builder/dist/out/runtime/hook-wiring.json の tool_aliases
-const WRITE_TOOLS = ['Write', 'Edit', 'NotebookEdit', 'apply_patch', 'write_file', 'replace'];
-const SHELL_TOOLS = ['Bash', 'run_shell_command'];
+// N-3（2026-08-25）— **MultiEdit が抜けていた。** 配線は当たるが中身を検査しないので、
+//   MultiEdit で書けば全ての WRITE 系ガードを素通りする（#119 と同型の「静かな空振り」）。
+//   Anthropic 公式プラグイン hookify が「file: Matches Edit, Write, MultiEdit tools」と
+//   明記しており、実在するツール名であることを確認済み。
+//   この配列と正本(tool_aliases)のズレは Test-NoSilentFailOpen で突き合わせる。
+const WRITE_TOOLS = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'apply_patch', 'write_file', 'replace'];
+// #294: Windows の Claude Code は PowerShell ツールでもシェルを実行する（従来は対象外で、全シェル系ガードを素通りしていた）
+const SHELL_TOOLS = ['Bash', 'run_shell_command', 'PowerShell'];
 function isWriteTool(name) { return WRITE_TOOLS.includes(String(name || '')); }
 function isShellTool(name) { return SHELL_TOOLS.includes(String(name || '')); }
 
@@ -60,15 +66,57 @@ function parsePatch(text) {
 // ---- stdin（フック入力 JSON）を読む -------------------------------------
 function readInput() {
   let raw = '';
-  try { raw = fs.readFileSync(0, 'utf8'); } catch (_) { raw = ''; }
+  // N-4（2026-08-25）— **読み取りの例外を「入力なし」と混ぜない。**
+  //   従来は catch で raw='' に落としていた。parseFailed も立たないため
+  //   「入力が来なかった」と同じ扱いになり、**全ガードが素通りして allow になる**。
+  //   実測(Windows): 空 stdin・閉じた stdin・パイプでは例外にならない（いずれも len=0 で成功）。
+  //   つまりここが効くのは異常時だけで、そのときこそ黙って通してはいけない。
+  let readFailed = false;
+  try { raw = fs.readFileSync(0, 'utf8'); } catch (_) { raw = ''; readFailed = true; }
   if (raw.charCodeAt(0) === 0xFEFF) raw = raw.slice(1); // BOM 耐性
+  // 2-17 是正（2026-08-23）— **パース失敗を「入力なし」と同じ扱いにしない。**
+  //   従来は catch で {} に落としていた。その結果 command も file_path も空になり、
+  //   **全ガードが素通りして allow になる**（フックは失敗しても非ブロッキングなので無言）。
+  //   §0-A の分類では「意図せずガバナンスを抜ける」に該当する最悪の形。
+  //
+  //   入力が空（raw === ''）と、入力があるのに壊れている（JSON.parse が投げた）は**別物**。
+  //   前者はフックを単体で叩いたときなどに正常に起こる。後者は起こってはいけない。
+  //   区別できるよう parseFailed を返し、判断はガード側に委ねる
+  //   （ここで一律 block すると、パースの揺れ1回で全ツール呼び出しが止まる）。
   let data = {};
-  try { data = raw ? JSON.parse(raw) : {}; } catch (_) { data = {}; }
+  let parseFailed = readFailed;   // 読めなかったのは「壊れている」側に数える
+  if (raw) {
+    try { data = JSON.parse(raw); }
+    catch (_) { data = {}; parseFailed = true; }
+  }
   const toolInput = data.tool_input || data.toolInput || {};
   const toolName = data.tool_name || data.toolName || '';
   let command = toText(toolInput.command);
-  let filePath = toText(toolInput.file_path || toolInput.filePath);
+  // N-3c（2026-08-25・実測で判明）— **ツールごとにパスの名前が違う。**
+  //   NotebookEdit は notebook_path を送るため file_path しか見ないとパスが空になり、
+  //   ~/workspace の外への書込みを**パスで判定するガードが素通り**する（N-3b と同じクラス）。
+  //   実測: Write+file_path は ask、NotebookEdit+notebook_path は無反応、
+  //         同じ NotebookEdit を file_path で送ると ask。名前を取りこぼしているだけだった。
+  //   別名を足しても、その名前で送ってこないツールでは何も変わらない（副作用が無い）。
+  //   absolute_path / path は CLI 側の改名に備えた保険。実測で確認できたのは notebook_path。
+  let filePath = toText(toolInput.file_path || toolInput.filePath ||
+                        toolInput.notebook_path || toolInput.notebookPath ||
+                        toolInput.absolute_path || toolInput.path);
   let content = toText(toolInput.content || toolInput.new_string || toolInput.new_source || toolInput.text);
+  // N-3b（2026-08-25・実測で判明）— **MultiEdit は content を送ってこない。**
+  //   実際の入力は {file_path, edits:[{old_string,new_string}]}。表に載せるだけでは
+  //   検査対象が空になり、配線は当たるのに素通りする（#119 と同じ形）。
+  //   既知の縁（許容・レビュー #194 で確認）: edits を改行で繋ぐため、1つの秘密が
+  //   2つの edit にまたがって分割されると連続一致を要求する検査はすり抜ける。
+  //   apply_patch の追加行の連結も同じ性質で、回避手段として不自然なので許容する。
+  //   追加される側(new_string)だけを繋ぐ。old_string を入れないのは、
+  //   秘密情報を「消す」編集まで止めてしまうのを避けるため（apply_patch の扱いと揃える）。
+  if (!content && Array.isArray(toolInput.edits)) {
+    content = toolInput.edits
+      .map((e) => toText(e && (e.new_string || e.new_source || e.content)))
+      .filter(Boolean)
+      .join('\n');
+  }
   let filePaths = filePath ? [filePath] : [];
 
   // apply_patch の本文を取り出す。2経路ある。
@@ -109,7 +157,7 @@ function readInput() {
     if (p.added) content = p.added;
   }
 
-  return { raw, toolName, toolInput, command, filePath, filePaths, content, patch, cwd: data.cwd || process.cwd() };
+  return { raw, parseFailed, readFailed, toolName, toolInput, command, filePath, filePaths, content, patch, cwd: data.cwd || process.cwd() };
 }
 
 // ---- policy（2層で解決する） ----------------------------------------------
@@ -181,9 +229,19 @@ function baselinePolicy() {
 // 例: baseline 不在の端末で GOV_POLICY_JSON に `_base` を1つ入れるだけで、resolver が
 //     「①あり」の分岐に切り替わり、従来と同一という不変条件が崩れる。
 const RESERVED_POLICY_KEYS = ['_base', '_env', 'locked'];
+// N-5（2026-08-25）— **②の方針が読めなかったことを黙らせない。**
+//   従来は catch が空で、GOV_POLICY_JSON が壊れていても無言で {guards:{}} に落ちていた。
+//   床(baseline)は破れないので**弱くはならない**が、②で指定した内容は黙って消える。
+//   管理者は「指定した」＝「効いている」と思い込む（やったことと効いたことの混同）。
+//   解決の意味は変えない（ここで止めると指定の揺れ1回で全ツール呼び出しが死ぬ）。
+//   代わりに**壊れた事実を持ち回り**、セッション表示で見えるようにする。
+//   **見えるようにする場所は session-banner 側**。ここにフラグを置いても消費者が居ない。
+//   バナーは意図的に hooklib を読んでいない（hooklib が構文エラーで落ちると表示ごと消える。
+//   2026-08-20 に第①層で実際に起きた形）。その設計を壊さないよう、同じ env を独立に見る。
 function envPolicy() {
   let o = { guards: {} };
-  try { if (process.env.GOV_POLICY_JSON) { const p = JSON.parse(process.env.GOV_POLICY_JSON); if (p && typeof p === 'object') o = p; } } catch (_) {}
+  try { if (process.env.GOV_POLICY_JSON) { const p = JSON.parse(process.env.GOV_POLICY_JSON); if (p && typeof p === 'object') o = p; } }
+  catch (_) { /* 解決の意味は変えない。見えるようにするのはバナー側 */ }
   for (const k of RESERVED_POLICY_KEYS) { if (k in o) delete o[k]; }
   if (!o.guards || typeof o.guards !== 'object') o.guards = {};
   return o;
@@ -382,8 +440,324 @@ function isNullish(c) {
   return false;
 }
 
+// ---- シェルの字句解析（#294・#295） ----------------------------------------
+// 従来の各ガードはコマンド全体の文字列を正規表現で照合していたため、
+// `gh … --body "cat .env …"` や `git commit -m "rm -rf / を防ぐ"` のように、
+// **引数として渡すだけの本文**でも止まっていた（2026-11-27 に実際に発生）。
+// ここでは、コマンドを実行の単位に分け、「実行される単語」と「データとして渡すだけの単語」を区別する。
+//
+//   pipeline : ; && || & 改行 で区切った範囲（パイプでつながったひとまとまり）
+//   segment  : | で区切った 1 コマンド
+//   word     : { text, quoted, first, op, exec }
+//                quoted … 一部でも引用符付き / first … セグメントの先頭
+//                op     … リダイレクト記号（> >> &> <）。直後の word がその宛先
+//                exec   … 実行されうる単語（引用符の外・セグメントの先頭・ラッパーに渡した単語）
+//
+// 引用符の中でも実行されるものは、中身を別の pipeline として解析して結果に足す:
+//   $( ) <( ) とバッククォート / bash -c・pwsh -Command など（-c 系フラグの値）/ シェルや eval の引数 /
+//   シェルへパイプする手前の文字列（echo '…' | bash）/ watch・su・ssh 等のラッパーに渡した文字列 /
+//   シェルに流すヒアドキュメント / 引用符なしヒアドキュメント中の $( )。
+// 解析できない入力（閉じていない引用符など）は ShellParseError を投げる。
+// 呼び出し側は**従来の全体照合に戻す**こと（止める側に倒す）。
+class ShellParseError extends Error {}
+const SHELL_MAX_DEPTH = 4;
+const POWERSHELL_TOOLS = ['PowerShell'];
+function isPowerShellTool(name) { return POWERSHELL_TOOLS.includes(String(name || '')); }
+
+// 渡した文字列をコマンドとして実行するもの
+const SHELL_INTERPRETERS = new Set([
+  'bash', 'sh', 'zsh', 'dash', 'ksh', 'fish', 'pwsh', 'powershell', 'cmd', 'eval', 'invoke-expression', 'iex',
+  'ssh', 'su', 'wsl',
+]);
+// 後ろの単語をコマンドとして実行するラッパー
+const SHELL_WRAPPERS = new Set([
+  'sudo', 'doas', 'env', 'nice', 'nohup', 'time', 'timeout', 'watch', 'xargs', 'stdbuf', 'ionice', 'chrt',
+  'setsid', 'strace', 'exec', 'command', 'builtin', 'flock', 'parallel', 'start-process', 'saps', 'start',
+  'invoke-command', 'icm', 'foreach-object', '%',
+]);
+// 直後の値をコマンドとして実行するフラグ
+const SHELL_COMMAND_FLAGS = /^(-c|--command|-command|\/c|\/k|-scriptblock|-argumentlist)$/i;
+
+function shellCmdName(text) {
+  return String(text || '').split(/[\/\\]/).pop().replace(/\.exe$/i, '').toLowerCase();
+}
+
+function readShellParen(s, i, ps) {
+  let depth = 1, j = i, q = null;
+  while (j < s.length) {
+    const c = s[j];
+    if (q === "'") { if (c === "'") q = null; j++; continue; }
+    if (q === '"') {
+      if (!ps && c === '\\') { j += 2; continue; }
+      if (ps && c === '`') { j += 2; continue; }
+      if (c === '"') q = null;
+      j++; continue;
+    }
+    if (c === "'" || c === '"') { q = c; j++; continue; }
+    if (!ps && c === '\\') { j += 2; continue; }
+    if (c === '(') depth++;
+    else if (c === ')') { depth--; if (depth === 0) return j; }
+    j++;
+  }
+  throw new ShellParseError('閉じていない $(');
+}
+
+function extractShellHeredocs(s) {
+  const docs = [];
+  const lines = s.split('\n');
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    out.push(line);
+    const re = /<<-?\s*(['"]?)([A-Za-z_][\w-]*)\1/g;
+    let m;
+    const pending = [];
+    while ((m = re.exec(line)) !== null) pending.push({ quoted: m[1] !== '', delim: m[2], header: line });
+    for (const p of pending) {
+      const body = [];
+      i++;
+      while (i < lines.length && lines[i].replace(/^\t+/, '') !== p.delim) { body.push(lines[i]); i++; }
+      if (i >= lines.length) throw new ShellParseError('閉じていないヒアドキュメント');
+      docs.push({ ...p, body: body.join('\n') });
+    }
+  }
+  return { rest: out.join('\n'), docs };
+}
+
+// 文字列 → pipeline[] → segment[] → word[]。実行される部分文字列は subs に集める。
+function tokenizeShell(s, ps, subs) {
+  const pipelines = [[[]]];
+  let word = null;
+  const seg = () => { const pl = pipelines[pipelines.length - 1]; return pl[pl.length - 1]; };
+  const flush = () => {
+    if (word === null) return;
+    const s0 = seg();
+    const last = s0[s0.length - 1];
+    if (last && last.op) word.redirTarget = true;                       // > の直後はリダイレクトの宛先
+    word.first = !word.redirTarget && !s0.some((x) => !x.op && !x.redirTarget);
+    s0.push(word); word = null;
+  };
+  const pushOp = (text) => { flush(); seg().push({ text, quoted: false, first: false, op: true }); };
+  const newSeg = () => { flush(); pipelines[pipelines.length - 1].push([]); };
+  const newPipeline = () => { flush(); pipelines.push([[]]); };
+  const w = () => (word === null ? (word = { text: '', quoted: false, op: false }) : word);
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    if ((c === '$' || c === '<' || c === '>') && s[i + 1] === '(') {
+      const end = readShellParen(s, i + 2, ps);
+      subs.push(s.slice(i + 2, end));
+      w().text += s.slice(i, end + 1);
+      i = end + 1; continue;
+    }
+    if (!ps && c === '`') {
+      const end = s.indexOf('`', i + 1);
+      if (end < 0) throw new ShellParseError('閉じていないバッククォート');
+      subs.push(s.slice(i + 1, end));
+      w().text += s.slice(i, end + 1);
+      i = end + 1; continue;
+    }
+    if (c === "'") {
+      const end = s.indexOf("'", i + 1);
+      if (end < 0) throw new ShellParseError("閉じていない '");
+      w().text += s.slice(i + 1, end); word.quoted = true;
+      i = end + 1; continue;
+    }
+    if (c === '"') {
+      let j = i + 1, buf = '';
+      for (;;) {
+        if (j >= s.length) throw new ShellParseError('閉じていない "');
+        const d = s[j];
+        if (d === '"') break;
+        if (!ps && d === '\\') { buf += s[j + 1] || ''; j += 2; continue; }
+        if (ps && d === '`') { buf += s[j + 1] || ''; j += 2; continue; }
+        if (d === '$' && s[j + 1] === '(') {
+          const end = readShellParen(s, j + 2, ps);
+          subs.push(s.slice(j + 2, end));
+          buf += s.slice(j, end + 1); j = end + 1; continue;
+        }
+        if (!ps && d === '`') {
+          const end = s.indexOf('`', j + 1);
+          if (end < 0) throw new ShellParseError('閉じていないバッククォート');
+          subs.push(s.slice(j + 1, end));
+          buf += s.slice(j, end + 1); j = end + 1; continue;
+        }
+        buf += d; j++;
+      }
+      w().text += buf; word.quoted = true;
+      i = j + 1; continue;
+    }
+    if (!ps && c === '\\') { w().text += s[i + 1] || ''; i += 2; continue; }
+    if (ps && c === '`') { w().text += s[i + 1] || ''; i += 2; continue; }
+    if (c === '>' || c === '<') {
+      // 直前が数字だけ（2> など）または * （PowerShell の *>）ならファイル記述子なので捨てる
+      if (word !== null && !word.quoted && /^(\d+|\*)$/.test(word.text)) word = null;
+      let op = c;
+      if (c === '>' && s[i + 1] === '>') { op = '>>'; i++; }
+      i++;
+      if (s[i] === '&') {                       // >&1 / <&0 はファイル記述子の複製（宛先なし）
+        i++;
+        while (i < s.length && /[\d-]/.test(s[i])) i++;
+        flush(); continue;
+      }
+      if (c === '<' && s[i] === '<') { i++; flush(); continue; }   // ヒアドキュメント記号（本文は別に処理済み）
+      pushOp(op); continue;
+    }
+    if (c === '\n' || c === ';') { newPipeline(); i++; continue; }
+    if (c === '&') {
+      if (s[i + 1] === '>') { pushOp('&>'); i += 2; continue; }
+      if (s[i + 1] === '&') { newPipeline(); i += 2; continue; }
+      newPipeline(); i++; continue;              // バックグラウンド実行 / PowerShell の呼び出し演算子
+    }
+    if (c === '|') {
+      if (s[i + 1] === '|') { newPipeline(); i += 2; continue; }
+      newSeg(); i++; continue;
+    }
+    if (/\s/.test(c) || c === '(' || c === ')') { flush(); i++; continue; }
+    if (ps && (c === '{' || c === '}' || c === ',')) { flush(); i++; continue; }
+    w().text += c; i++;
+  }
+  flush();
+  // 空のセグメント・空の pipeline を落とす
+  return pipelines.map((pl) => pl.filter((sg) => sg.length)).filter((pl) => pl.length);
+}
+
+// コマンド文字列を解析する。{ pipelines, heredocs } を返す（pipelines は入れ子の分も平らに含む）。
+function parseShell(cmd, opts) {
+  const ps = !!(opts && opts.powershell);
+  const depth = (opts && opts.depth) || 0;
+  if (depth > SHELL_MAX_DEPTH) throw new ShellParseError('入れ子が深すぎる');
+  const { rest, docs } = extractShellHeredocs(String(cmd || ''));
+  const subs = [];
+  const pipelines = tokenizeShell(rest, ps, subs);
+  const nested = [];   // [text, powershell]
+  const isExecPos = (wd) => !wd.op && (!wd.quoted || wd.first);
+  for (const pl of pipelines) {
+    const segInterp = pl.map((sg) => sg.some((wd) => isExecPos(wd) && SHELL_INTERPRETERS.has(shellCmdName(wd.text))));
+    const plInterp = segInterp.some(Boolean);
+    pl.forEach((sg, si) => {
+      const wrap = sg.some((wd) => isExecPos(wd) && SHELL_WRAPPERS.has(shellCmdName(wd.text))) ||
+        (sg.some((wd) => isExecPos(wd) && shellCmdName(wd.text) === 'find') && sg.some((wd) => /^-(exec|execdir|ok|okdir)$/.test(wd.text)));
+      const childPs = ps || sg.some((wd) => /^(pwsh|powershell)(\.exe)?$/i.test(shellCmdName(wd.text)));
+      sg.forEach((wd, k) => {
+        if (wd.op) { wd.exec = false; return; }
+        const spaced = /\s/.test(wd.text);
+        // ラッパーに渡した 1 語（'cat' など）は、引用符付きでもコマンドとして実行される
+        wd.exec = !wd.quoted || wd.first || (wrap && !spaced);
+        const prev = sg[k - 1];
+        const afterFlag = !!prev && !prev.op && !prev.quoted && SHELL_COMMAND_FLAGS.test(prev.text);
+        // 引用符付きの文字列で、実行されうるもの → 中身を解析する
+        if (afterFlag || (wd.quoted && (plInterp || wrap))) nested.push([wd.text, childPs]);
+      });
+      // eval / Invoke-Expression の引数はつなげてコマンドとして解析する
+      const ev = sg.findIndex((wd) => isExecPos(wd) && ['eval', 'invoke-expression', 'iex'].includes(shellCmdName(wd.text)));
+      if (ev >= 0 && sg.length > ev + 1) nested.push([sg.slice(ev + 1).filter((x) => !x.op).map((x) => x.text).join(' '), ps]);
+    });
+  }
+  for (const sub of subs) nested.push([sub, ps]);
+  for (const doc of docs) {
+    const head = tokenizeShell(doc.header.replace(/<<.*$/, ''), ps, []).flat().flat();
+    const interp = head.some((wd) => SHELL_INTERPRETERS.has(shellCmdName(wd.text)));
+    doc.interp = interp;
+    if (interp) nested.push([doc.body, ps]);
+    else if (!doc.quoted) {
+      const inner = [];
+      tokenizeShell(doc.body.replace(/["']/g, ' '), ps, inner);
+      for (const sub of inner) nested.push([sub, ps]);
+    }
+  }
+  const all = pipelines.slice();
+  const heredocs = docs.slice();
+  for (const [text, childPs] of nested) {
+    const r = parseShell(text, { powershell: childPs, depth: depth + 1 });
+    all.push(...r.pipelines);
+    heredocs.push(...r.heredocs);
+  }
+  return { pipelines: all, heredocs };
+}
+
+// 解析に失敗したら null（呼び出し側は従来の全体照合に戻る）。ShellParseError 以外の例外は投げ直す。
+function tryParseShell(cmd, opts) {
+  try { return parseShell(cmd, opts); }
+  catch (e) { if (e instanceof ShellParseError) return null; throw e; }
+}
+
+// セグメントの中で、指定したコマンドとして実行される単語の位置を返す（ラッパー越し・引用符付き先頭も含む）
+function shellVerbIndexes(sg, names) {
+  const set = names instanceof Set ? names : new Set(names);
+  const out = [];
+  sg.forEach((wd, k) => { if (wd.exec && set.has(shellCmdName(wd.text))) out.push(k); });
+  return out;
+}
+// 指定位置より後の引数（リダイレクト記号とその宛先は除く）
+function shellArgsAfter(sg, k) {
+  const out = [];
+  for (let j = k + 1; j < sg.length; j++) {
+    if (sg[j].op) { j++; continue; }
+    out.push(sg[j]);
+  }
+  return out;
+}
+// リダイレクトの宛先（> >> &>。< は読み込みなので除く）
+function shellRedirectTargets(sg) {
+  const out = [];
+  sg.forEach((wd, k) => { if (wd.op && wd.text !== '<' && sg[k + 1]) out.push(sg[k + 1].text); });
+  return out;
+}
+
+// PowerShell コマンドレットのパス引数（-Path / -LiteralPath / -FilePath / -Destination、無ければ位置引数）
+const PS_VALUE_FLAGS = /^-(path|literalpath|filepath|destination|value|encoding|itemtype|name|filter|include|exclude|newname|credential|delimiter|stream)$/i;
+function psPathArgs(args, which) {
+  const named = {};
+  const positional = [];
+  for (let j = 0; j < args.length; j++) {
+    const t = args[j].text;
+    if (!args[j].quoted && /^-[A-Za-z]/.test(t)) {
+      const m = t.match(/^-([A-Za-z]+):(.+)$/);
+      if (m) { named[m[1].toLowerCase()] = m[2]; continue; }
+      if (PS_VALUE_FLAGS.test(t) && args[j + 1]) { named[t.slice(1).toLowerCase()] = args[j + 1].text; j++; }
+      continue;
+    }
+    positional.push(t);
+  }
+  if (which === 'destination') return [named.destination || positional[1]].filter(Boolean);
+  if (which === 'all') return [named.path, named.literalpath, named.filepath].filter(Boolean).concat(positional);
+  return [named.path || named.literalpath || named.filepath || positional[0]].filter(Boolean);
+}
+
+const PS_WRITE_FIRST = new Set(['set-content', 'add-content', 'ac', 'out-file', 'clear-content', 'clc', 'new-item', 'ni', 'md', 'export-csv', 'set-acl']);
+const PS_WRITE_ALL = new Set(['remove-item', 'ri', 'del', 'erase', 'rd']);
+const PS_WRITE_DEST = new Set(['copy-item', 'cpi', 'copy', 'move-item', 'mi', 'move', 'rename-item', 'rni']);
+
+// 解析結果から書込み・削除の対象パスを取り出す。解析できなければ null。
+function shellWriteTargetsParsed(parsed, ps) {
+  const out = [];
+  for (const pl of parsed.pipelines) {
+    for (const sg of pl) {
+      out.push(...shellRedirectTargets(sg));
+      for (const k of shellVerbIndexes(sg, ['tee'])) {
+        for (const a of shellArgsAfter(sg, k)) if (!a.text.startsWith('-')) out.push(a.text);
+      }
+      for (const k of shellVerbIndexes(sg, ['cp', 'mv', 'install', 'rsync'])) {
+        const args = shellArgsAfter(sg, k).filter((a) => !a.text.startsWith('-'));
+        if (args.length >= 2) out.push(args[args.length - 1].text);
+      }
+      for (const k of shellVerbIndexes(sg, ['rm', 'rmdir', 'shred', 'unlink', 'mkdir', 'touch'])) {
+        for (const a of shellArgsAfter(sg, k)) if (!a.text.startsWith('-')) out.push(a.text);
+      }
+      if (ps) {
+        for (const k of shellVerbIndexes(sg, PS_WRITE_FIRST)) out.push(...psPathArgs(shellArgsAfter(sg, k), 'first'));
+        for (const k of shellVerbIndexes(sg, PS_WRITE_ALL)) out.push(...psPathArgs(shellArgsAfter(sg, k), 'all'));
+        for (const k of shellVerbIndexes(sg, PS_WRITE_DEST)) out.push(...psPathArgs(shellArgsAfter(sg, k), 'destination'));
+      }
+    }
+  }
+  return out;
+}
+
 // ---- Bash コマンドから書込み対象（宛先パス）を抽出 -----------------------
 // リダイレクト先 / tee / cp・mv・install・rsync の宛先を返す。読取専用コマンドでは空配列。
+// 解析できない入力の受け皿（従来の全体照合）として残す。
 function bashWriteTargets(cmd) {
   const out = [];
   if (!cmd) return out;
@@ -402,15 +776,32 @@ function bashWriteTargets(cmd) {
   return out;
 }
 
-// ---- Bash コマンドが「実体のある書込み」を含むか判定 ---------------------
-// heredoc / sed -i / cp・mv 等の書込動詞 / nullish でないリダイレクト先が1つでもあれば true。
+// ---- シェルのコマンドが「実体のある書込み」を含むか判定 -------------------
+// ヒアドキュメント / sed -i / 書込動詞 / nullish でないリダイレクト先が1つでもあれば true。
 // 純粋な読み取り（ls / cat / grep、`2>/dev/null` 付き含む）では false。
-function bashHasRealWrite(cmd) {
+// #295: 動詞は「実行される単語」だけ数える（`git commit -m "rm …"` の本文では発火しない）。
+const WRITE_VERBS = ['cp', 'mv', 'install', 'rsync', 'dd', 'ln', 'mkdir', 'touch', 'rm', 'rmdir', 'shred', 'unlink'];
+const PS_WRITE_VERBS = [...PS_WRITE_FIRST, ...PS_WRITE_ALL, ...PS_WRITE_DEST];
+function bashHasRealWrite(cmd, opts) {
   if (!cmd) return false;
-  if (/<<-?\s*["']?[A-Za-z_]/.test(cmd)) return true;            // heredoc 本体を書込む
-  if (/\bsed\b[^|;&]*\s-i\b/.test(cmd)) return true;             // in-place 編集
-  if (/\b(?:cp|mv|install|rsync|dd|ln|mkdir|touch|rm|rmdir|shred|unlink)\b/.test(cmd)) return true;
-  return bashWriteTargets(cmd).some((t) => t && !isNullish(t));  // ファイルへのリダイレクト
+  const ps = !!(opts && opts.powershell);
+  const parsed = tryParseShell(cmd, { powershell: ps });
+  if (!parsed) {
+    if (/<<-?\s*["']?[A-Za-z_]/.test(cmd)) return true;            // heredoc 本体を書込む
+    if (/\bsed\b[^|;&]*\s-i\b/.test(cmd)) return true;             // in-place 編集
+    if (/\b(?:cp|mv|install|rsync|dd|ln|mkdir|touch|rm|rmdir|shred|unlink)\b/.test(cmd)) return true;
+    return bashWriteTargets(cmd).some((t) => t && !isNullish(t));  // ファイルへのリダイレクト
+  }
+  if (parsed.heredocs.some((d) => !d.interp)) return true;
+  for (const pl of parsed.pipelines) {
+    for (const sg of pl) {
+      if (shellVerbIndexes(sg, ['sed']).some((k) => shellArgsAfter(sg, k).some((a) => !a.quoted && /^-[a-zA-Z]*i/.test(a.text)))) return true;
+      if (shellVerbIndexes(sg, WRITE_VERBS).length) return true;
+      if (ps && shellVerbIndexes(sg, PS_WRITE_VERBS).length) return true;
+    }
+  }
+  // リダイレクト・tee・cp 等の宛先が1つでも実在のファイルなら書込み（tee を落とすと個人パスのガードが緩む・差分比較で検出）
+  return shellWriteTargetsParsed(parsed, ps).some((t) => t && !isNullish(t));
 }
 
 // ---- 出力ヘルパ ----------------------------------------------------------
@@ -425,6 +816,53 @@ function ask(reason) {
   }));
   process.exit(0);
 }
+// 2-17: 入力が壊れていたときの共通の身の振り方。
+//   **locked なガード**（会社として踏み越えてはならない一線）では素通りさせない。
+//   ただし block もしない — パースの揺れ1回で全ツール呼び出しが止まるのは別の事故になる。
+//   **ask にして人に判断を渡す**。§0-A の「意図せず抜けるものは構造でカバー、
+//   意図して抜けるときは警告」に沿う形。
+//   locked でないガードは従来どおり素通りさせる（過剰反応で使えなくなるのを避ける）。
+// 会社方針で緩められない対象かどうか。**bail の判定にだけ使う。**
+//
+// `isGuardLocked` は baseline（第①層の policy）が無いと全ガードで false を返す。
+// 一方 `guardMode` には baseline 不在時のフォールバック（COMPILED_FLOOR を下限に使う）が
+// 既にある。つまり「mode は下限が効くのに、素通り防止だけ効かない」という**自コード内の
+// 非一貫**があった（レビュー指摘 ④#3）。baseline を置けない端末は移行期の正常状態と
+// 自分で定義しているので、そこで素通り防止が消えるのは筋が通らない。
+//
+// `isGuardLocked` 自体は変えない。あれは組織設定から mode をどう受け付けるかの判定で、
+// 意味を広げると別の挙動に波及する。
+function isFloorGuard(name) {
+  try { if (isGuardLocked(name)) return true; } catch (_) {}
+  return COMPILED_FLOOR.includes(name);
+}
+
+function bailOnBrokenInput(guardName, input) {
+  if (!input || !input.parseFailed) return false;
+  if (!isFloorGuard(guardName)) return false;
+  ask('[' + guardName + '] フックへの入力を解釈できませんでした。' +
+      'この項目は会社方針で緩められない対象のため、素通りさせず確認を求めます。' +
+      '繰り返す場合は AD へ連絡してください（ad_sherpa@sigmaxyz.com）。');
+  return true;   // ask() は exit するのでここへは来ない。呼び出し側の意図を明示するため返す
+}
+
+// 設定ファイル（パターン定義など）が読めなかったときの扱い。
+//
+// **判定材料が無いまま allow してはいけない。** 2-17 で入力破損を塞いだのと同じ理由で、
+// 緩められない対象では素通りさせず確認を求める。緩められる対象では従来どおり allow する
+// （検査できないことを理由に業務を止めない）。
+//
+// 実害の形: フックの写しは利用者が書ける場所にも配られる（Gemini/Codex 向けの
+// ~/workspace/.sigmaxyz/hooks/ とプラグインのキャッシュ）。そこではパターン定義を
+// 1ファイル消すだけで、警告ゼロのまま検査が止まっていた。
+function bailOnBrokenConfig(guardName, what) {
+  if (!isFloorGuard(guardName)) return false;
+  ask('[' + guardName + '] ' + what + ' を読み込めませんでした。' +
+      'この項目は会社方針で緩められない対象のため、判定材料が無い状態で素通りさせず確認を求めます。' +
+      '繰り返す場合は AD へ連絡してください（ad_sherpa@sigmaxyz.com）。');
+  return true;   // ask() は exit するのでここへは来ない。呼び出し側の意図を明示するため返す
+}
+
 function notify(systemMessage) {
   try { process.stdout.write(JSON.stringify({ systemMessage, continue: true, suppressOutput: false })); } catch (_) {}
   process.exit(0);
@@ -433,9 +871,11 @@ function notify(systemMessage) {
 module.exports = {
   readInput, toText, parsePatch,
   WRITE_TOOLS, SHELL_TOOLS, isWriteTool, isShellTool,
-  policy, guardMode, guardParam, enforce, excludePatterns, isExcludedPath, isGuardLocked, baselinePolicy,
+  policy, guardMode, guardParam, enforce, excludePatterns, isExcludedPath, isGuardLocked, isFloorGuard, baselinePolicy,
   expandHome, toAbsolute, normalize, HOME,
   allowedWriteRoots, isInsideWorkspace,
   isSystemPath, isNullish, bashWriteTargets, bashHasRealWrite,
-  block, allow, ask, notify,
+  ShellParseError, parseShell, tryParseShell, isPowerShellTool, shellCmdName, shellVerbIndexes, shellArgsAfter,
+  shellRedirectTargets, shellWriteTargetsParsed, SHELL_INTERPRETERS, SHELL_WRAPPERS,
+  block, allow, ask, notify, bailOnBrokenInput, bailOnBrokenConfig,
 };

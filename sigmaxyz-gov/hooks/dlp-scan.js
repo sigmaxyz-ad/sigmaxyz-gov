@@ -8,13 +8,24 @@ const path = require('path');
 const H = require('./lib/hooklib');
 
 const inp = H.readInput();
+// 2-17: 入力が壊れていたら素通りさせない。このガードは locked（緩められない対象）。
+//   従来は JSON パース失敗時に空の入力として扱い、**判定材料が無いまま allow していた**。
+if (H.bailOnBrokenInput('dlp', inp)) { /* ask して終了 */ }
 const MODE = H.guardMode('dlp', 'block');
 if (MODE === 'off') H.allow();
 
 let cfg = { patterns: [], keywords: null };
 try {
   cfg = JSON.parse(fs.readFileSync(path.join(__dirname, 'dlp_patterns.json'), 'utf8'));
-} catch (_) { H.allow(); }
+} catch (_) {
+  // ★2026-08-23 是正（レビュー指摘 ④#1）: 従来はここで H.allow() していた。
+  //   2-17 で「入力が壊れていたら素通りさせない」を足した**その7行下**が同じ形だった。
+  //   パターン定義が読めなければ**判定材料がゼロ**なので、素通りは 2-17 と同じ穴。
+  //   フックの写しは利用者が書ける場所にも配られるため、1ファイル消すだけで
+  //   警告なしに検査が止まっていた。
+  if (H.bailOnBrokenConfig('dlp', 'DLP のパターン定義（dlp_patterns.json）')) { /* ask して終了 */ }
+  H.allow();   // 緩められる設定のときだけここへ来る（検査できないことで業務を止めない）
+}
 
 const EXTERNAL_SEND = /(gmail.*(send|draft)|create_draft|send_message|slack.*(post|send)|box.*upload|drive.*create|notebooklm.*source_add|comment|reply)/i;
 

@@ -1,6 +1,6 @@
 {
-  "version": "2.2",
-  "origin": "ae-core/policies/dlp_patterns.json (v1.0) を流用し、秘密情報・API キーパターンを追加。v2.1: generic_secret_assignment の (?i) インラインフラグ(JS で無効・死にパターン化)を flags:\"i\" へ是正 / v2.2: OAuth アクセストークン(ya29)・SA 鍵 JSON・OAuth クライアントシークレット(GOCSPX)・Slack・Asana PAT・JWT を追加（ad-tasks#61 の実運用で、実在する資格情報がどれも未検出だったため）。 レビュー反映: asana_pat の GID 桁数を可変化（16桁固定は実トークンを取り逃す）／github_pat_・xapp- を追加。 xapp- の version 部を [0-9]+ に（1桁固定だと将来 2桁化で取り逃す）。",
+  "version": "2.3",
+  "origin": "ae-core/policies/dlp_patterns.json (v1.0) を流用し、秘密情報・API キーパターンを追加。v2.1: generic_secret_assignment の (?i) インラインフラグ(JS で無効・死にパターン化)を flags:\"i\" へ是正 / v2.2: OAuth アクセストークン(ya29)・SA 鍵 JSON・OAuth クライアントシークレット(GOCSPX)・Slack・Asana PAT・JWT を追加（ad-tasks#61 の実運用で、実在する資格情報がどれも未検出だったため）。 レビュー反映: asana_pat の GID 桁数を可変化（16桁固定は実トークンを取り逃す）／github_pat_・xapp- を追加。 xapp- の version 部を [0-9]+ に（1桁固定だと将来 2桁化で取り逃す）。 v2.3: my_number に検査用数字の確認（validate）と、Box の URL・フォルダ/ファイル ID の直後は数えない（ignore_prefix）を追加（#305。Box の 12 桁 ID が毎回マイナンバー候補として警告されていた）。",
   "patterns": [
     {
       "name": "my_number",
@@ -12,7 +12,9 @@
         "マイナンバー",
         "個人番号",
         "マイナ"
-      ]
+      ],
+      "validate": "my_number_check_digit",
+      "ignore_prefix": "box\\.com/[^\\s\"']*|(?:folder|file|parent|item)_?ids?[\"']?\\s*[:=]\\s*[\"']?"
     },
     {
       "name": "credit_card",

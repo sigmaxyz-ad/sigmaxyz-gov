@@ -44,6 +44,23 @@ else { H.allow(); }
 
 if (!target.trim()) H.allow();
 
+// #305: マイナンバーの検査用数字（12桁目）の式。12桁の数字列のうち、これを満たさないものはマイナンバーではない。
+//   Box の ID など、無関係な 12 桁の数字の約 9 割がここで外れる。
+function myNumberCheckDigitOk(s) {
+  const d = String(s).replace(/\D/g, '');
+  if (d.length !== 12) return false;
+  let sum = 0;
+  for (let n = 1; n <= 11; n++) {
+    const p = Number(d[11 - n]);            // 検査用数字の左隣から右→左に P1..P11
+    const q = n <= 6 ? n + 1 : n - 5;
+    sum += p * q;
+  }
+  const r = sum % 11;
+  const check = r <= 1 ? 0 : 11 - r;
+  return check === Number(d[11]);
+}
+const VALIDATORS = { my_number_check_digit: myNumberCheckDigitOk };
+
 const blockHits = [];
 const warnHits = [];
 for (const p of cfg.patterns || []) {
@@ -51,7 +68,22 @@ for (const p of cfg.patterns || []) {
   // flags は per-pattern 指定（例 "i"）。JS RegExp は (?i) 等のインラインフラグを解釈できず
   // throw するため、大小無視は必ず p.flags で与える。'g' は常に付与（重複排除）。
   try { re = new RegExp(p.pattern, 'g' + String(p.flags || '').replace(/g/g, '')); } catch (_) { continue; }
-  const found = target.match(re);
+  // #305: validate（検査用数字など）と ignore_prefix（直前の文脈が ID の場所なら数えない）で絞る。
+  //   ignore_prefix が壊れていたら絞らない（＝検出する側に倒す）。
+  // 文脈語（マイナンバー等）が本文にあるときは validate で絞らない。転記ミスのある本物の番号や
+  //   見本の番号も、文脈語付きなら従来どおり止める（#306 レビュー3回目）。
+  const lcTarget = target.toLowerCase();
+  const hasContext = Array.isArray(p.escalate_keywords) &&
+    p.escalate_keywords.some((k) => lcTarget.includes(String(k).toLowerCase()));
+  const validate = hasContext ? undefined : VALIDATORS[p.validate];
+  let ignoreRe = null;
+  if (p.ignore_prefix) { try { ignoreRe = new RegExp('(?:' + p.ignore_prefix + ')$', 'i'); } catch (_) { ignoreRe = null; } }
+  const found = [];
+  for (const m of target.matchAll(re)) {
+    if (validate && !validate(m[0])) continue;
+    if (ignoreRe && ignoreRe.test(target.slice(Math.max(0, m.index - 80), m.index))) continue;
+    found.push(m[0]);
+  }
   if (found && found.length) {
     const entry = { name: p.name, desc: p.description, count: found.length };
     let action = p.action;

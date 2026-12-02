@@ -30,6 +30,47 @@ const text = H.isShellTool(inp.toolName)
   : (inp.content || '');
 if (!text.trim()) H.allow();
 
+// #302 項目3: 一時ディレクトリは配布物ではない。書込先がすべて一時ディレクトリなら対象外（Write/Edit 系）。
+// 判定は「\ → /」「/c/ → c:/」「.. を畳む」の正規化後に、接頭辞一致で行う（#309 レビュー minor 1・2）。
+//   - `<一時>/../workspace/x` のように一時ディレクトリの外へ出るパスは一時扱いにしない
+//   - `…/workspace/proj/AppData/Local/Temp/x` のような途中一致は一時扱いにしない
+function normTempCandidate(p) {
+  let s = String(p || '').replace(/^["']|["']$/g, '').replace(/\\/g, '/');
+  s = s.replace(/^\/([a-z])\//i, '$1:/');
+  const m = s.match(/^([a-z]:)(\/.*)?$/i);
+  const n = m ? m[1] + path.posix.normalize(m[2] || '/') : path.posix.normalize(s);
+  return n.replace(/\/+$/, '').toLowerCase();
+}
+// Windows の既定の一時ディレクトリ（<ドライブ>:/Users/<名>/AppData/Local/Temp）。8.3 短縮形の %TEMP% でも当たるよう、名前の部分は問わない
+const TEMP_RE = /^[a-z]:\/users\/[^/]+\/appdata\/local\/temp(?:\/|$)/;
+const tempRoots = [os.tmpdir(), process.env.TEMP, process.env.TMP, process.env.TMPDIR]
+  .filter(Boolean).map(normTempCandidate).filter(Boolean);
+function isTempPath(p) {
+  const n = normTempCandidate(p);
+  if (!n) return false;
+  if (TEMP_RE.test(n)) return true;
+  return tempRoots.some((r) => n === r || n.startsWith(r + '/'));
+}
+if (!H.isShellTool(inp.toolName)) {
+  const targets = ((inp.filePaths && inp.filePaths.length) ? inp.filePaths : [inp.filePath]).filter(Boolean);
+  if (targets.length && targets.every(isTempPath)) H.allow();
+}
+
+// #302 項目3: シェルでは「参照しているだけのパス」を検査から外す。
+//   - 一時ディレクトリ（scratchpad など）を指すパス（全社規範で一時的な参照は可）
+//   - cd / pushd / Set-Location / git -C の行き先（移動先であって、書き込む中身ではない）
+// heredoc 本体や echo の中身に書いた workspace 側の個人パスは、これまでどおり検査する。
+const PATH_TOKEN = /(["']?)((?:[A-Za-z]:[\\/]|\/(?:c\/)?)(?:Users|home)[\\/][^\s"'|;&<>()`]*)\1/gi;
+// コマンドの先頭（行頭・; & | ( の直後）にある cd 等だけを対象にする（echo "cd …" の中身は伏せない・#309 nit 1）
+const CD_TARGET = /((?:^|[;&|(\n])\s*(?:(?:cd|pushd|Set-Location|sl|chdir)\s+|git\s+-C\s+))(["']?)([^\s"'|;&<>]+)\2/gi;
+function maskReferences(s) {
+  return s
+    .replace(CD_TARGET, (m, verb, q) => `${verb}${q}<dir>${q}`)
+    .replace(PATH_TOKEN, (m, q, p) => (isTempPath(p) ? `${q}<tmp>${q}` : m));
+}
+const scanned = H.isShellTool(inp.toolName) ? maskReferences(text) : text;
+if (!scanned.trim()) H.allow();
+
 const userName = (os.userInfo && os.userInfo().username) || path.basename(os.homedir() || '') || '';
 
 const patterns = [
@@ -39,7 +80,7 @@ const patterns = [
 const generic = ['', 'user', 'username', 'youruser', 'name', '<name>', '<user>', 'public', 'default', 'all users'];
 const hits = [];
 for (const p of patterns) {
-  const m = text.match(p.re);
+  const m = scanned.match(p.re);
   if (m) {
     const seg = (m[1] || '').toLowerCase();
     if (generic.includes(seg)) continue;
@@ -48,7 +89,7 @@ for (const p of patterns) {
 }
 if (userName && userName.length >= 3) {
   const reName = new RegExp(`\\b${userName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
-  if (reName.test(text) && !hits.some((h) => h.toLowerCase().includes(userName.toLowerCase()))) {
+  if (reName.test(scanned) && !hits.some((h) => h.toLowerCase().includes(userName.toLowerCase()))) {
     hits.push(`ログイン名(個人名): ${userName}`);
   }
 }

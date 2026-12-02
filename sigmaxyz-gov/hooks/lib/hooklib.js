@@ -64,6 +64,8 @@ function parsePatch(text) {
 }
 
 // ---- stdin（フック入力 JSON）を読む -------------------------------------
+// 入力で受け取ったイベント名。block() が拒否の伝え方を選ぶのに使う（ae-config#131）。
+let lastEventName = '';
 function readInput() {
   let raw = '';
   // N-4（2026-08-25）— **読み取りの例外を「入力なし」と混ぜない。**
@@ -89,6 +91,7 @@ function readInput() {
     try { data = JSON.parse(raw); }
     catch (_) { data = {}; parseFailed = true; }
   }
+  lastEventName = String(data.hook_event_name || data.hookEventName || '');
   const toolInput = data.tool_input || data.toolInput || {};
   const toolName = data.tool_name || data.toolName || '';
   let command = toText(toolInput.command);
@@ -967,8 +970,24 @@ function bashHasRealWrite(cmd, opts) {
 }
 
 // ---- 出力ヘルパ ----------------------------------------------------------
+// ae-config#131（2026-10-19）— **PreToolUse の拒否は JSON の deny + exit 0 で伝える。終了コードに頼らない。**
+//   Windows の Codex はフックを PowerShell 経由で起動し、`pwsh -Command` は中の exit 2 を 1 に丸める。
+//   Codex は exit 2 以外の非 0 を「フックの失敗」として**そのまま実行を続ける**（fail-open）。
+//   stdout の `hookSpecificOutput.permissionDecision: "deny"` + exit 0 は終了コードを経由しないので
+//   シェルに依らず届く（#131 本文のケース B・2026-10-16 の実測）。Claude Code もこの形を公式に受ける
+//   （ask() と同じ出し方）。
+//   **PreToolUse 以外（Gemini の BeforeTool・イベント名が無い単体実行など）は従来どおり exit 2。**
+//   Gemini の JSON は `decision` で形が違い、hookSpecificOutput を読まないため。
+//   stderr にも理由を出す（exit 0 のときは表示に使われないが、ログと単体実行の確認のため）。
 function block(message) {
-  process.stderr.write(message.endsWith('\n') ? message : message + '\n');
+  const text = message.endsWith('\n') ? message : message + '\n';
+  process.stderr.write(text);
+  if (lastEventName === 'PreToolUse') {
+    process.stdout.write(JSON.stringify({
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: message },
+    }));
+    process.exit(0);
+  }
   process.exit(2);
 }
 function allow() { process.exit(0); }

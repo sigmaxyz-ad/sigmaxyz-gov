@@ -111,32 +111,75 @@ function legacyCandidates(cmd) {
   return candidates;
 }
 
+// 解析できない入力（従来の抽出に戻す場合）で、コマンド位置に cd 等があるか
+const LEGACY_CD = /(?:^|[;&|(\n])\s*(?:cd|chdir|pushd|popd|set-location|sl|push-location|pop-location)(?:\s|$)/i;
+
+// 書込先 1 件を、ありうる作業フォルダ全部で解いて判定する。最も重い結果を返す。
+//   3=system（既定 block）> 2=outside（既定 ask）> 1=unknown（作業フォルダを判定できない・ask）> null（問題なし）
+// Windows の /srv のような「ドライブ相対」は、ツール呼び出しの cwd のドライブで解く（従来どおり）。
+function classify(text, cwds, conv) {
+  if (!text || H.isNullish(text)) return null;
+  const c = conv(text);
+  // 変数・グロブ・コマンド置換を含む宛先は絶対パス解決できないため、生文字列でシステム領域のみ判定。
+  if (/[$*`]/.test(c)) {
+    if (H.isSystemPath(text) || H.isSystemPath(c)) return { sev: 3, shown: c };
+    return null;
+  }
+  if (H.isSystemPath(text)) return { sev: 3, shown: text };
+  if (H.isSystemPath(c)) return { sev: 3, shown: c };
+  const e = H.expandHome(c);
+  let worst = null;
+  const bump = (r) => { if (!worst || r.sev > worst.sev) worst = r; };
+  for (const b of cwds) {
+    const joined = H.joinCwd(b, e);
+    if (joined === H.CWD_UNKNOWN) { bump({ sev: 1, shown: e }); continue; }
+    const abs = path.resolve(inp.cwd || H.HOME, joined);
+    if (H.isSystemPath(joined)) return { sev: 3, shown: joined };
+    if (H.isSystemPath(abs)) return { sev: 3, shown: abs };
+    if (!H.isInsideWorkspace(abs)) bump({ sev: 2, shown: abs });
+  }
+  return worst;
+}
+
 if (H.isShellTool(inp.toolName)) {
-  // シェル経由の apply_patch（heredoc / argv 連結）で切り出した対象ファイルも検査する。
-  // コマンド文字列からの宛先抽出ではパッチの対象ファイルを拾えないため、ここが無いと素通りする。
-  if (inp.patch) checkTargets(inp.filePaths, 'シェル経由 apply_patch の書込対象');
   const cmd = inp.command || '';
-  if (!cmd.trim()) H.allow();
   // #295: hooklib の字句解析で「実行される単語」から書込先を取り出す。
   //   従来の抽出（下の legacyCandidates）はリダイレクト記号を文字列のどこでも拾うため、
   //   `echo "x > /etc/foo"` のような引用符の中でも発火していた。解析できない入力だけ従来の抽出に戻す。
   // #294: PowerShell の書込系コマンドレット（Set-Content / Out-File / Remove-Item / Copy-Item 等）も拾う。
+  // #315: 同じコマンドの cd / pushd / Set-Location を追い、相対パスは書込みの時点でありうる作業フォルダ
+  //   全部で解く。Bash ツール（Windows）の /c/… と /tmp は Windows のパスに直してから判定する。
   const PS = H.isPowerShellTool(inp.toolName);
-  const parsed = H.tryParseShell(cmd, { powershell: PS });
-  const raw = parsed ? H.shellWriteTargetsParsed(parsed, PS) : legacyCandidates(cmd);
-  // deny() は最初の1件で打ち切られるので、重い方（システム領域）を先に並べる（checkTargets と同じ理由）
-  const candidates = raw.filter((c) => c && H.isSystemPath(c)).concat(raw.filter((c) => !(c && H.isSystemPath(c))));
-  for (let c of candidates) {
-    if (!c) continue;
-    if (H.isNullish(c)) continue;
-    // 変数・グロブ・コマンド置換を含む宛先は絶対パス解決できないため、生文字列でシステム領域のみ判定。
-    if (c.includes('$') || c.includes('*') || c.includes('`')) {
-      if (H.isSystemPath(c)) deny(c, 'シェルのシステム領域パス', true);
-      continue;
+  const conv = PS ? (p) => p : H.fromGitBashPath;
+  const base = inp.cwd || H.HOME;
+  const parsed = cmd.trim() ? H.tryParseShell(cmd, { powershell: PS }) : null;
+  let items, allCwds;
+  if (parsed) {
+    ({ targets: items, allCwds } = H.shellWriteTargetsWithCwd(parsed, PS, base));
+  } else {
+    allCwds = LEGACY_CD.test(cmd) ? [base, H.CWD_UNKNOWN] : [base];
+    items = (cmd.trim() ? legacyCandidates(cmd) : []).map((text) => ({ text, cwds: allCwds }));
+  }
+  const findings = items.map((it) => ({ r: classify(it.text, it.cwds, conv), where: 'シェルの書込/削除対象' }));
+  // シェル経由の apply_patch（heredoc / argv 連結）で切り出した対象ファイルも検査する。
+  // コマンド文字列からの宛先抽出ではパッチの対象ファイルを拾えないため、ここが無いと素通りする。
+  if (inp.patch) {
+    for (const t of inp.filePaths) findings.push({ r: classify(t, allCwds, conv), where: 'シェル経由 apply_patch の書込対象' });
+  }
+  // deny() は最初の1件で打ち切られるので、重い方（システム領域）から順に出す
+  const hits = findings.filter((f) => f.r).sort((a, b) => b.r.sev - a.r.sev);
+  for (const { r, where } of hits) {
+    if (r.sev === 3) deny(r.shown, where === 'シェルの書込/削除対象' ? 'シェルのシステム領域パス' : where, true);
+    else if (r.sev === 2) deny(r.shown, where);
+    else if (MODE !== 'off') {
+      H.enforce(MODE,
+        `[guard-workspace-write] 書込先の場所を判定できません（同じコマンドの cd の行き先が変数・コマンド置換です）。\n` +
+          `  対象: ${r.shown}\n` +
+          `  検出箇所: ${where}\n\n` +
+          `cd の行き先が workspace の外やシステム領域だと、相対パスの書込がそこに入ります。\n` +
+          `意図した操作であれば承認してください（書込先を絶対パスで書くと、この確認は出ません）。`
+      );
     }
-    const abs = H.toAbsolute(c, inp.cwd);
-    if (H.isSystemPath(c) || H.isSystemPath(abs)) deny(H.isSystemPath(c) ? c : abs, 'シェルのシステム領域パス', true);
-    else if (!H.isInsideWorkspace(abs)) deny(abs, 'シェルの書込/削除対象');
   }
   H.allow();
 }

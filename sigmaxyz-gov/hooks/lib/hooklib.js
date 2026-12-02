@@ -398,22 +398,71 @@ function normalize(p) {
   return n;
 }
 
+// #315: 実在する最長の親を realpath で長い名前に揃える（8.3 短縮形の %TEMP%・ジャンクション対策）。
+// 書込先はまだ無いことが多いので、無い部分は後ろに付け直す。解決できなければ path.resolve の結果を返す。
+function canonicalPath(p) {
+  const start = path.resolve(p);
+  let cur = start;
+  const tail = [];
+  for (let i = 0; i < 256; i++) {
+    try {
+      const real = fs.realpathSync.native(cur);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch (_) { /* 無ければ親へ */ }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    tail.push(path.basename(cur));
+    cur = parent;
+  }
+  return start;
+}
+
+// #315: Bash ツール（Windows では Git Bash）のパスの書き方を Windows のパスに直す。
+//   /c/Windows/x → C:/Windows/x ／ /tmp/x → <%TEMP%>/x（Git for Windows の /tmp は %TEMP%）
+// 直さないと /c/Windows/… が C:\c\Windows\… と解かれ、システム領域の判定（既定 block）を外れる。
+// PowerShell ツールには使わない（PowerShell の /tmp は <ドライブ>:\tmp で、%TEMP% ではない）。
+// .. は畳まない（呼び出し側の path.resolve が畳む。isSystemPath は畳んだ結果でも見る）。
+function fromGitBashPath(p) {
+  if (process.platform !== 'win32' || !p) return p;
+  const s = String(p);
+  let m = s.match(/^\/([a-zA-Z])(?=\/|$)(.*)$/);
+  if (m) return m[1].toUpperCase() + ':' + (m[2] || '/');
+  m = s.match(/^\/tmp(?=\/|$)(.*)$/);
+  if (m) return (process.env.TEMP || os.tmpdir()).replace(/\\/g, '/') + m[1];
+  return p;
+}
+
 // ---- ユーザー自由領域（workspace）判定 ----------------------------------
-function allowedWriteRoots() {
+function allowedWriteRootsRaw() {
   const roots = [
     path.join(HOME, 'workspace'),
     os.tmpdir(),
     path.join(HOME, '.config', 'Code'),
     path.join(HOME, 'AppData', 'Roaming', 'Code'),
     path.join(HOME, 'AppData', 'Roaming', 'Claude'),
+    // #315: Claude アプリの作業領域（セッション間の共有メモ等）。全社規範「アプリがネイティブに使う領域への必要な書き込みは可」。
+    // Roaming/Claude（既に許可）と同じ扱い。AppData/Local の他の場所は従来どおり確認を出す
+    path.join(HOME, 'AppData', 'Local', 'Claude-Data'),
     path.join(HOME, '.gitconfig'),
   ];
   if (process.platform === 'win32' && process.env.TEMP) roots.push(process.env.TEMP);
-  return roots.map(normalize);
+  return roots;
 }
+function allowedWriteRoots() {
+  return allowedWriteRootsRaw().map(normalize);
+}
+let canonicalRootsCache = null;
+function allowedWriteRootsCanonical() {
+  if (!canonicalRootsCache) canonicalRootsCache = allowedWriteRootsRaw().map((r) => normalize(canonicalPath(r)));
+  return canonicalRootsCache;
+}
+// 書いたとおりの名前で一致するか、長い名前に揃えて一致するか（#315: どちらかで内側なら内側）。
+// 前者は従来の判定そのもの（従来より緩くしない）。後者は %TEMP% が 8.3 短縮形の PC で、
+// 正式な名前（C:/Users/<名>/AppData/Local/Temp/…）を作業フォルダの外と誤判定しないため。
 function isInsideWorkspace(absPath) {
-  const target = normalize(absPath);
-  return allowedWriteRoots().some((root) => target === root || target.startsWith(root + '/'));
+  const under = (t, roots) => roots.some((root) => t === root || t.startsWith(root + '/'));
+  if (under(normalize(absPath), allowedWriteRoots())) return true;
+  return under(normalize(canonicalPath(absPath)), allowedWriteRootsCanonical());
 }
 
 // ---- 「疑いようのないシステム領域」判定（原則ではなくハード保護対象） ------
@@ -539,7 +588,14 @@ function tokenizeShell(s, ps, subs) {
   };
   const pushOp = (text) => { flush(); seg().push({ text, quoted: false, first: false, op: true }); };
   const newSeg = () => { flush(); pipelines[pipelines.length - 1].push([]); };
-  const newPipeline = () => { flush(); pipelines.push([[]]); };
+  // sep は直前の区切り（; && || & 改行）。cd の効き方を追うのに使う（#315）。
+  // 空の pipeline（`a &&` + 改行 など）は作り直さず、最初の区切りを残す
+  const newPipeline = (sep) => {
+    flush();
+    const cur = pipelines[pipelines.length - 1];
+    if (cur.every((sg) => !sg.length)) { if (cur.sep === undefined) cur.sep = sep; return; }
+    const pl = [[]]; pl.sep = sep; pipelines.push(pl);
+  };
   const w = () => (word === null ? (word = { text: '', quoted: false, op: false }) : word);
   let i = 0;
   while (i < s.length) {
@@ -603,14 +659,14 @@ function tokenizeShell(s, ps, subs) {
       if (c === '<' && s[i] === '<') { i++; flush(); continue; }   // ヒアドキュメント記号（本文は別に処理済み）
       pushOp(op); continue;
     }
-    if (c === '\n' || c === ';') { newPipeline(); i++; continue; }
+    if (c === '\n' || c === ';') { newPipeline(c); i++; continue; }
     if (c === '&') {
       if (s[i + 1] === '>') { pushOp('&>'); i += 2; continue; }
-      if (s[i + 1] === '&') { newPipeline(); i += 2; continue; }
-      newPipeline(); i++; continue;              // バックグラウンド実行 / PowerShell の呼び出し演算子
+      if (s[i + 1] === '&') { newPipeline('&&'); i += 2; continue; }
+      newPipeline('&'); i++; continue;           // バックグラウンド実行 / PowerShell の呼び出し演算子
     }
     if (c === '|') {
-      if (s[i + 1] === '|') { newPipeline(); i += 2; continue; }
+      if (s[i + 1] === '|') { newPipeline('||'); i += 2; continue; }
       newSeg(); i++; continue;
     }
     if (/\s/.test(c) || c === '(' || c === ')') { flush(); i++; continue; }
@@ -619,7 +675,7 @@ function tokenizeShell(s, ps, subs) {
   }
   flush();
   // 空のセグメント・空の pipeline を落とす
-  return pipelines.map((pl) => pl.filter((sg) => sg.length)).filter((pl) => pl.length);
+  return pipelines.map((pl) => { const f = pl.filter((sg) => sg.length); f.sep = pl.sep; return f; }).filter((pl) => pl.length);
 }
 
 // コマンド文字列を解析する。{ pipelines, heredocs } を返す（pipelines は入れ子の分も平らに含む）。
@@ -673,7 +729,8 @@ function parseShell(cmd, opts) {
     all.push(...r.pipelines);
     heredocs.push(...r.heredocs);
   }
-  return { pipelines: all, heredocs };
+  // top: 先頭から top 個がこのコマンド自体の pipeline（以降は $( )・bash -c 等の入れ子を平らにしたもの）
+  return { pipelines: all, heredocs, top: pipelines.length };
 }
 
 // 解析に失敗したら null（呼び出し側は従来の全体照合に戻る）。ShellParseError 以外の例外は投げ直す。
@@ -753,6 +810,111 @@ function shellWriteTargetsParsed(parsed, ps) {
     }
   }
   return out;
+}
+
+// ---- 書込みの時点の作業フォルダを追う（#315） ------------------------------
+// 相対パスの書込先をツール呼び出しの cwd で解くと、`cd C:/Windows/System32 && echo a > x.txt` が
+// workspace 内の x.txt に見えて通ってしまう。同じコマンドの cd / pushd / Set-Location を追い、
+// 書込みの時点でありうる作業フォルダを「集合」で持つ（どれか1つでも危険なら危険とみなす）。
+//   - `cd X && …`        … && の右は X だけ（cd が失敗すれば右は走らない）
+//   - `cd X; …` `|| …`  … 元のフォルダと X の両方（cd が失敗しても右が走る）
+//   - $( )・bash -c 等の入れ子 … それまでに現れた全フォルダのどれでもありうる
+//   - popd / cd -        … それまでに現れた全フォルダのどれでもありうる
+//   - 行き先が変数・コマンド置換・グロブ … 判定できない（CWD_UNKNOWN。呼び出し側で確認に倒す）
+// git -C は git 自身の作業フォルダだけを変え、シェルのリダイレクト先には効かないので追わない。
+const CWD_UNKNOWN = '\u0000cwd-unknown';
+const CD_VERBS = new Set(['cd', 'chdir', 'pushd', 'set-location', 'sl', 'push-location']);
+const CD_BACK_VERBS = new Set(['popd', 'pop-location']);
+const CD_PREFIX = new Set(['builtin', 'command']);
+// 複合構文の予約語。字句解析は `{ cd /etc` `then cd /etc` `do cd /etc` を1セグメントにするので、
+// 先頭の予約語を読み飛ばした位置をコマンド位置とみなす（読み飛ばさないと cd を見落とす）。
+const SHELL_RESERVED_LEAD = new Set(['{', 'then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time']);
+// 先頭がこれら（case / for / select 等）で始まるセグメントは、cd の位置を確実に決められない。
+// その中に cd があれば行き先を判定できないもの（CWD_UNKNOWN＝確認）として扱う。
+const SHELL_RESERVED_ANY = new Set([...SHELL_RESERVED_LEAD, 'case', 'for', 'select', 'in', 'function', 'coproc']);
+// cd のフラグ（bash: -L -P -e -@ / PowerShell: -PassThru 等）。PowerShell の -Path 等は psPathArgs が扱う
+function shellCdsInSegment(sg, ps) {
+  const out = [];
+  // コマンド位置 = セグメント先頭から、予約語・builtin/command だけが続いた直後
+  let lead = true;
+  const reservedSeg = !ps && sg.length > 0 && !sg[0].op && SHELL_RESERVED_ANY.has(sg[0].text);
+  sg.forEach((wd, k) => {
+    if (wd.op) { lead = false; return; }
+    const atCmd = lead;
+    const lower = shellCmdName(wd.text);
+    lead = lead && !wd.quoted && (
+      (!ps && SHELL_RESERVED_LEAD.has(wd.text)) || CD_PREFIX.has(lower)
+    );
+    if (!wd.exec) return;
+    const name = lower;
+    if (!atCmd) {
+      if (reservedSeg && (CD_VERBS.has(name) || CD_BACK_VERBS.has(name))) out.push({ kind: 'unknown', raw: wd.text });
+      return;
+    }
+    if (CD_BACK_VERBS.has(name)) { out.push({ kind: 'back' }); return; }
+    if (!CD_VERBS.has(name)) return;
+    const args = shellArgsAfter(sg, k);
+    let dir;
+    if (ps) dir = psPathArgs(args, 'first')[0];
+    else dir = (args.find((a) => a.quoted || !/^-/.test(a.text) || a.text === '-') || {}).text;
+    if (dir === undefined || dir === '' || dir === '~') { out.push({ kind: 'to', dir: HOME }); return; }
+    if (dir === '-' || dir === '+') { out.push({ kind: 'back' }); return; }
+    if (/[$`*?%]/.test(dir) || /^~[^/\\]/.test(dir)) { out.push({ kind: 'unknown', raw: dir }); return; }
+    out.push({ kind: 'to', dir: expandHome(ps ? dir : fromGitBashPath(dir)) });
+  });
+  return out;
+}
+
+// Windows では、ドライブ名つき（C:\…）か UNC（\\…）だけが作業フォルダに依らない絶対パス。
+function isFullyQualified(p) {
+  if (process.platform !== 'win32') return path.isAbsolute(p);
+  return /^([a-zA-Z]:[\\/]|[\\/]{2})/.test(p);
+}
+// 作業フォルダ base から rel を解く。Windows で /etc のような「/ で始まりドライブ名の無い」パスは、
+// C:\etc に解いてしまうと isSystemPath の判定（/etc /usr …）を外れるため、/ 区切りのまま持つ。
+// 呼び出し側は、結果を isSystemPath で見たうえで、path.resolve したものを workspace 判定に使う。
+function joinCwd(base, rel) {
+  if (isFullyQualified(rel)) return path.resolve(rel);
+  if (base === CWD_UNKNOWN) return CWD_UNKNOWN;
+  if (process.platform === 'win32') {
+    const r = rel.replace(/\\/g, '/');
+    if (r.startsWith('/')) return path.posix.normalize(r);
+    if (/^[\\/](?![\\/])/.test(base)) return path.posix.join(base.replace(/\\/g, '/'), r);
+  }
+  return path.resolve(base, rel);
+}
+
+// 解析結果から、書込み・削除の対象と、その時点でありうる作業フォルダの集合を返す。
+//   targets: [{ text, cwds: string[] }]（cwds に CWD_UNKNOWN が入りうる）
+//   allCwds: コマンド中に現れた全フォルダ（シェル経由 apply_patch の相対パスを解くのに使う）
+function shellWriteTargetsWithCwd(parsed, ps, cwd) {
+  const start = cwd || HOME;
+  const top = typeof parsed.top === 'number' ? parsed.top : parsed.pipelines.length;
+  const seen = new Set([start]);
+  let cur = new Set([start]);
+  let fallback = new Set();
+  const targets = [];
+  const resolveFrom = joinCwd;
+  parsed.pipelines.forEach((pl, i) => {
+    if (i === top) { cur = new Set(seen); fallback = new Set(); }
+    else if (i > 0 && pl.sep !== '&&') { for (const c of fallback) cur.add(c); fallback = new Set(); }
+    const before = cur;
+    for (const sg of pl) {
+      for (const cd of shellCdsInSegment(sg, ps)) {
+        let next;
+        if (cd.kind === 'back') next = new Set(seen);
+        else if (cd.kind === 'unknown') next = new Set([CWD_UNKNOWN]);
+        else next = new Set([...cur].map((b) => resolveFrom(b, cd.dir)));
+        for (const c of cur) fallback.add(c);
+        cur = next;
+        for (const c of next) seen.add(c);
+      }
+    }
+    // 同じ pipeline の中の書込みは、cd の前後どちらのフォルダでもありうる（`cd x | …` はサブシェル等）
+    const cwds = [...new Set([...before, ...cur])];
+    for (const text of shellWriteTargetsParsed({ pipelines: [pl] }, ps)) targets.push({ text, cwds });
+  });
+  return { targets, allCwds: [...seen] };
 }
 
 // ---- Bash コマンドから書込み対象（宛先パス）を抽出 -----------------------
@@ -873,7 +1035,8 @@ module.exports = {
   WRITE_TOOLS, SHELL_TOOLS, isWriteTool, isShellTool,
   policy, guardMode, guardParam, enforce, excludePatterns, isExcludedPath, isGuardLocked, isFloorGuard, baselinePolicy,
   expandHome, toAbsolute, normalize, HOME,
-  allowedWriteRoots, isInsideWorkspace,
+  allowedWriteRoots, isInsideWorkspace, canonicalPath, fromGitBashPath,
+  CWD_UNKNOWN, shellWriteTargetsWithCwd, joinCwd, isFullyQualified,
   isSystemPath, isNullish, bashWriteTargets, bashHasRealWrite,
   ShellParseError, parseShell, tryParseShell, isPowerShellTool, shellCmdName, shellVerbIndexes, shellArgsAfter,
   shellRedirectTargets, shellWriteTargetsParsed, SHELL_INTERPRETERS, SHELL_WRAPPERS,

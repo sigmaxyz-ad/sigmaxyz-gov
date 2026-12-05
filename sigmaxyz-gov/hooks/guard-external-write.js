@@ -14,11 +14,59 @@ if (MODE === 'off') H.allow();
 const EXTERNAL_TOOL =
   /(gmail.*(send|draft|create_draft)|send_message|slack.*(post|send)|box.*(shared_link|collaboration)|drive.*(create|upload|copy)|notebooklm.*share)/i;
 
+// 2026-12-03: Claude Desktop の内部ツール（`mcp__ccd_` で始まる）は外部送信ではない。
+//   `mcp__ccd_session_mgmt__send_message` はアプリ内で別のセッションへ指示を渡すだけなのに、
+//   素の `send_message` に当たって「外部システムへの書込/送信」の確認が出ていた。
+//   Slack の `slack_send_message` など、ほかのサーバーの send_message は今までどおり確認する。
+const DESKTOP_INTERNAL_TOOL = /^mcp__ccd_/;
+
 const reasonBase =
   '外部システムへの書込/送信です（コンプラを守ったフェアユース）。' +
   '送信先・内容を確認し、意図した操作か承認してください。';
 
-if (inp.toolName && EXTERNAL_TOOL.test(inp.toolName)) {
+// ---- MCP ツール（シェル以外）の判定 ------------------------------------------
+// 2026-12-03: 社内の Slack・Box への操作で毎回確認が出ていたのを、判別できる範囲で減らす。
+//   フックが見られるのはツール名と入力だけ。**判別できないものは確認に倒す。**
+//   - Slack の下書き（*_draft）は送られないので確認しない。予約送信（schedule）は送信と同じに扱う
+//   - Slack の送信は確認を残す。送り先が社外と共有された Slack Connect のチャンネルかどうかは、
+//     channel_id（社内と同じ C… の形）からは見分けられないため
+//   - Box の読み取り（list_*／get_* 等）は確認しない（list_item_collaborations が
+//     box.*collaboration に当たっていた）
+//   - Box の共有リンクは、access が全部 company／collaborators のときだけ確認しない。open・指定なしは確認
+//   - Box のコラボレーター追加は、宛先が全部 @sigmaxyz.com のメールアドレスのときだけ確認しない。
+//     ユーザー ID・グループ ID での指定（宛先が見えない）は確認
+const COMPANY_MAIL = /^[^@\s]+@sigmaxyz\.com$/i;
+const BOX_INTERNAL_ACCESS = new Set(['company', 'collaborators']);
+function collectValues(obj, keyRe, out = [], depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 6) return out;
+  for (const [k, v] of Object.entries(obj)) {
+    if (v && typeof v === 'object') collectValues(v, keyRe, out, depth + 1);
+    else if (keyRe.test(k) && v !== undefined && v !== null && v !== '') out.push(String(v));
+  }
+  return out;
+}
+function toolNeedsConfirm(name, input) {
+  if (!name || DESKTOP_INTERNAL_TOOL.test(name)) return false;
+  const verb = name.replace(/^mcp__.*?__/, '');
+  if (/slack/i.test(name)) {
+    if (/draft/i.test(verb)) return false;
+    if (/(send|post|schedule)/i.test(verb)) return true;
+  }
+  if (/box/i.test(name) && /(shared_link|collaboration)/i.test(verb)) {
+    if (/^(list|get|search|read)_/i.test(verb)) return false;
+    if (/shared_link/i.test(verb)) {
+      const access = collectValues(input, /^access$/i).map((v) => v.toLowerCase());
+      return !(access.length > 0 && access.every((v) => BOX_INTERNAL_ACCESS.has(v)));
+    }
+    const mails = collectValues(input, /^(login|email)$/i);
+    const byId = collectValues(input, /^(user_id|group_id)$/i).length > 0 ||
+      collectValues(input, /^type$/i).some((v) => /^group$/i.test(v));
+    return !(mails.length > 0 && !byId && mails.every((m) => COMPANY_MAIL.test(m)));
+  }
+  return EXTERNAL_TOOL.test(name);
+}
+
+if (inp.toolName && toolNeedsConfirm(inp.toolName, inp.toolInput)) {
   H.enforce(MODE, `${reasonBase}\n  ツール: ${inp.toolName}`);
 }
 

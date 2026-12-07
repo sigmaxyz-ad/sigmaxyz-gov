@@ -133,7 +133,8 @@ function inspectUserPhase() {
 
 // ── AD 管轄のツールが古ければ知らせる（2026-11-27 追加・ae-config#298）──────────
 // 新 PC の一式は C:\Program Files に置かれ、AD からは書き換えられない。一方、利用者の領域の
-// ツール（Claude Code・VS Code・uv・D2・marp・mmdc）は利用者が自分で更新する。
+// ツール（Claude Code・VS Code・uv・D2・marp・mmdc・uv で入れた Python）は利用者が自分で更新する。
+// 下限の初期値の正本は dev/org-settings/SX_TOOL_MIN_VERSIONS.json（管理画面へはこれを貼る）。
 // 脆弱性が出たときに AD が全員へ知らせられるよう、**下限の版の一覧を組織設定の env に置き**、
 // ここで入っている版と比べる。一覧は管理画面で書き換えるだけで全員の次回起動から効く。
 //
@@ -149,16 +150,57 @@ function inspectUserPhase() {
 // TM 管理のソフト（Node.js・Git・PowerShell 7・7-Zip）は対象外。TM が更新する。
 //
 // 入っていないツール・版が読めないツールは知らせない（入れていない人に更新を促さない）。
+// 一覧に知らないツール名・読めない下限が書かれていたら、黙って飛ばさず1行で知らせる
+// （書き損じに気付けないと、脆弱性の知らせが出ていないことに誰も気付けない）。
+//
+// how は利用者の権限だけでできる手順にする（配布の入れ方に合わせる。install-tools.*）。
+// 関数なら下限の版（[major, minor, patch]）を受け取り、その版を入れる手順を返す。
+const isWin = process.platform === 'win32';
 const TOOL_PROBES = {
-  claude: { label: 'Claude Code', cmd: 'claude', how: 'claude update（Scoop で入れた場合は scoop update claude-code）' },
+  // Windows で npm から入れた claude は claude.cmd しか無く、.exe を探す確認では見つからない。
+  // そのときは npm の置き場の package.json から版を読む（cmd を通さない方針はそのまま）。
+  claude: { label: 'Claude Code', cmd: 'claude',
+            pkgFallback: ['tools/npm-global/node_modules/@anthropic-ai/claude-code/package.json',
+                          'tools/npm-global/lib/node_modules/@anthropic-ai/claude-code/package.json',
+                          '%APPDATA%/npm/node_modules/@anthropic-ai/claude-code/package.json'],
+            how: 'claude update（Scoop で入れた場合は scoop update claude-code）' },
   // VS Code の zip 版は、版ごとのフォルダ（tools/vscode/<コミットの短縮名>/resources/...）の下に入る
   // （SX PC で実測・2026-11-28）。古い形（直下の resources）も見る。複数あれば最も新しい版を採る。
+  // 配布は公式の zip（ポータブル版）を tools/vscode に展開している。zip 版は自分では更新しないので、
+  // 最新の zip を同じ場所に上書きで展開する（設定・拡張は data フォルダにあり、そのまま残る）。
   code: { label: 'VS Code', pkg: ['tools/vscode/resources/app/package.json'],
           pkgSub: { dir: 'tools/vscode', rel: 'resources/app/package.json' },
-          how: 'AD シェルパ（ad_sherpa@sigmaxyz.com）の案内に従って更新してください' },
+          how: 'VS Code をすべて閉じてから PowerShell で ' +
+               'iwr https://update.code.visualstudio.com/latest/win32-x64-archive/stable -OutFile $env:TEMP\\vscode.zip; ' +
+               'Expand-Archive $env:TEMP\\vscode.zip $env:USERPROFILE\\workspace\\tools\\vscode -Force' +
+               '（設定と拡張は data フォルダに残ります）' },
   uv: { label: 'uv', cmd: 'uv', how: 'uv self update' },
+  // 配布は Windows では公式の tar.gz から d2.exe を workspace\tools\bin に置き、Linux では公式の
+  // install.sh で入れる。どちらも管理者権限は要らない。
   d2: { label: 'D2', cmd: 'd2',
-        how: 'AD シェルパ（ad_sherpa@sigmaxyz.com）の案内に従って更新してください' },
+        how: (min) => {
+          const v = 'v' + min.join('.');
+          return isWin
+            ? 'PowerShell で $t="$env:TEMP\\d2-update"; New-Item -Force -ItemType Directory $t | Out-Null; ' +
+              'iwr https://github.com/terrastruct/d2/releases/download/' + v + '/d2-' + v + '-windows-amd64.tar.gz -OutFile $t\\d2.tar.gz; ' +
+              'tar -xzf $t\\d2.tar.gz -C $t; ' +
+              'Copy-Item (Get-ChildItem $t -Recurse -Filter d2.exe)[0].FullName $env:USERPROFILE\\workspace\\tools\\bin\\d2.exe -Force'
+            : 'curl -fsSL https://d2lang.com/install.sh | sh -s --';
+        } },
+  // Python は配布が uv で利用者の領域に入れている（uv python install --default）。
+  // 確かめるのも uv が管理する Python だけにする（利用者が自分で入れた Python・OS の Python は見ない）。
+  // 複数の版が入っていれば最も新しい版を採る（VS Code と同じ考え方）。
+  python: { label: 'Python（uv で入れたもの）', cmd: 'uv',
+            args: ['python', 'list', '--only-installed', '--managed-python', '--output-format', 'json'],
+            parse: (out) => {
+              let list;
+              try { list = JSON.parse(out); } catch (_) { return null; }
+              if (!Array.isArray(list)) return null;
+              const vs = list.filter((x) => x && x.implementation === 'cpython' && typeof x.version === 'string')
+                .map((x) => parseVer(x.version)).filter(Boolean);
+              return vs.length ? vs.reduce((a, b) => (verLess(a, b) ? b : a)).join('.') : null;
+            },
+            how: (min) => 'uv self update のあと uv python install --upgrade --default ' + min[0] + '.' + min[1] },
   marp: { label: 'marp', pkg: ['tools/npm-global/node_modules/@marp-team/marp-cli/package.json',
                                'tools/npm-global/lib/node_modules/@marp-team/marp-cli/package.json'],
           how: 'npm install -g @marp-team/marp-cli' },
@@ -221,27 +263,43 @@ function probeVersion(p) {
     const cp = require('child_process');
     // Windows でも cmd を通さず、PATH から .exe を直接探して起動する。cmd 経由だと、時間切れで
     // cmd を止めても子のプロセスが出力をつかんだまま残り、spawnSync が待ち続けて締め切りが
-    // 効かない。.exe が見つからない（.cmd だけの入口）ツールは確かめない。
-    // 起動するのは決め打ちの名前と --version だけで、一覧（組織設定）の内容は入らない。
+    // 効かない。.exe が見つからない（.cmd だけの入口）ツールは、pkgFallback があればそこから読み、
+    // 無ければ確かめない。
+    // 起動するのは決め打ちの名前と決め打ちの引数だけで、一覧（組織設定）の内容は入らない。
     let exe = p.cmd;
-    if (process.platform === 'win32') {
+    if (isWin) {
       exe = null;
       for (const d of String(process.env.PATH || process.env.Path || '').split(';')) {
         if (!d) continue;
         const f = path.join(d.replace(/^"|"$/g, ''), p.cmd + '.exe');
         try { if (fs.existsSync(f)) { exe = f; break; } } catch (_) { /* 読めない PATH は飛ばす */ }
       }
-      if (!exe) return null;
+      if (!exe) return readFallback(p);
     }
-    const r = cp.spawnSync(exe, ['--version'],
+    const r = cp.spawnSync(exe, p.args || ['--version'],
       { timeout: Math.min(PROBE_EACH_MS, left), windowsHide: true, encoding: 'utf8' });
+    if (r.error && r.error.code === 'ENOENT') return readFallback(p);
     if (r.error || r.status !== 0) return null;
+    if (p.parse) return p.parse(r.stdout || '');
     return (r.stdout || '').trim().split(/\r?\n/)[0] || null;
   } catch (_) { return null; }
 }
 
+// 入口のコマンドが見つからないときだけ使う。起動はしない（ファイルを読むだけ）。
+function readFallback(p) {
+  for (const rel of p.pkgFallback || []) {
+    const f = rel.startsWith('%APPDATA%/')
+      ? (process.env.APPDATA ? path.join(process.env.APPDATA, rel.slice('%APPDATA%/'.length)) : null)
+      : path.join(ws, rel);
+    if (!f) continue;
+    const v = readPkgVersion(f);
+    if (v) return v;
+  }
+  return null;
+}
+
 function inspectToolVersions() {
-  const r = { state: 'n/a', stale: [], note: '' };
+  const r = { state: 'n/a', stale: [], ignored: [], note: '' };
   const raw = process.env.SX_TOOL_MIN_VERSIONS;
   if (!raw) return r;
   let list;
@@ -253,12 +311,17 @@ function inspectToolVersions() {
     const p = TOOL_PROBES[key];
     const spec = typeof list[key] === 'string' ? { min: list[key] } : (list[key] || {});
     const min = parseVer(spec.min);
-    if (!p || !min) continue;          // 知らないツール・下限の書き損じは黙って飛ばす
+    // 知らないツール・下限の書き損じは確かめないが、黙らせない（キーは表示用に切り詰める）。
+    if (!p || !min) {
+      r.ignored.push(String(key).replace(/[^\x20-\x7e]/g, '?').slice(0, 40) + (p ? '（下限が読めない）' : '（知らないツール名）'));
+      continue;
+    }
     const have = parseVer(probeVersion(p));
     if (!have) continue;
     if (verLess(have, min)) {
       r.stale.push({ label: p.label, have: have.join('.'), min: min.join('.'),
-                     how: typeof spec.how === 'string' && spec.how ? spec.how : p.how,
+                     how: typeof spec.how === 'string' && spec.how ? spec.how
+                       : (typeof p.how === 'function' ? p.how(min) : p.how),
                      why: typeof spec.why === 'string' ? spec.why : '' });
     }
   }
@@ -369,6 +432,10 @@ if (tv.state === 'stale') {
 }
 if (tv.skipped) {
   tvWarn += '\n時間内に確かめきれなかったツールがあります（次回の起動で確かめます）。';
+}
+if (tv.ignored && tv.ignored.length) {
+  tvWarn += '\nツールの更新確認の一覧（組織設定）に確かめられない項目があります: ' + tv.ignored.join(', ') +
+    '。AD へ連絡してください（ad_sherpa@sigmaxyz.com）。';
 }
 if (tv.state === 'broken') {
   // 一覧が壊れていると、脆弱性の知らせが黙って出なくなる。設定した側に気付かせる。

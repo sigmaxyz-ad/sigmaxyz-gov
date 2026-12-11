@@ -110,6 +110,8 @@ function psWebSends(args) {
   }
   return false;
 }
+// 2026-12-09: Box の現行のアップロード用ホストは upload.app.box.com（upload.box.com の旧ホストも残す）。
+//   0.8.8 の確認の約 1 割は、このホストへの格納（curl -F）だった。
 // #305: 送り先が Box のアップロード用ホストだけなら、社内の Box への格納として確認しない。
 //   許可リスト方式: 送り先になりうる引数（オプションの値でない引数）が **すべて** Box のアップロード URL だと
 //   確かめられたときだけ確認を省く。形の分からない引数・送り先をすり替えるオプションが1つでもあれば確認する。
@@ -118,9 +120,20 @@ function psWebSends(args) {
 // 解析器ごとに解釈がずれる（WHATWG の new URL は `\` を `/` とみなすが、curl は認証部の一部とみなし
 // `https://upload.box.com\@evil/` で evil に送る — #306 レビュー2回目）。`@`・`\`・空白・制御文字・非 ASCII は通さない。
 const BOX_UPLOAD_URL =
-  /^https:\/\/upload\.box\.com(?::443)?(?:\/[A-Za-z0-9._~!$&'()*+,;=:%\/-]*)?(?:\?[A-Za-z0-9._~!$&'()*+,;=:%\/?-]*)?$/;
+  /^https:\/\/upload\.(?:app\.)?box\.com(?::443)?(?:\/[A-Za-z0-9._~!$&'()*+,;=:%\/-]*)?(?:\?[A-Za-z0-9._~!$&'()*+,;=:%\/?-]*)?$/;
 function isBoxUploadUrl(s) {
   return BOX_UPLOAD_URL.test(String(s));
+}
+// 2026-12-09: 送り先がこの PC（または ssh 先の機械）自身のループバックだけなら、外部への送信ではない
+//   （自分で立てた localhost のサーバー・音声や画面の常駐ツールへの POST。0.8.8 で毎日のように確認が出ていた）。
+//   Box と同じ許可リスト方式: 送り先になりうる引数が **すべて** ループバックの URL と確かめられたときだけ確認を省く。
+//   ホスト部は localhost / 127.x.y.z / [::1] だけ（直後は :ポート・/・?・終端のいずれか）。`@`（認証部のすり替え）・`\`・
+//   空白・制御文字・非 ASCII は通さない。-x（プロキシ）・--resolve・--connect-to・設定ファイルが付けば確認する（下の
+//   CURL_REDIRECT_LONG と shortClusterRedirects）。127.1・0x7f.1 のような別の書き方は確認に倒す。
+const LOOPBACK_URL =
+  /^(?:https?:\/\/)?(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d{1,5})?(?:[\/?][A-Za-z0-9._~!$&'()*+,;=:%\/?-]*)?$/i;
+function isLoopbackUrl(s) {
+  return LOOPBACK_URL.test(String(s));
 }
 // 値を1つ取る curl のオプション（値は送り先ではないので飛ばす）。ここに無いオプションの後ろの引数は送り先として調べる。
 const CURL_VALUE_OPTS = new Set([
@@ -129,73 +142,75 @@ const CURL_VALUE_OPTS = new Set([
   '-A', '--user-agent', '-b', '--cookie', '-c', '--cookie-jar', '-e', '--referer', '--oauth2-bearer',
   '-m', '--max-time', '--connect-timeout', '--retry', '-w', '--write-out',
 ]);
-// 送り先を変えうる・別の設定を読み込むオプション（付いていたら確認する）
-const CURL_REDIRECT_LONG = /^--(config|proxy|preproxy|socks4a?|socks5(-hostname)?|resolve|connect-to|next)(=|$)/;
+// 送り先を変えうる（--location 系＝リダイレクト追従を含む）・別の設定を読み込むオプション（付いていたら確認する）
+const CURL_REDIRECT_LONG = /^--(loc[a-z-]*|config|proxy|preproxy|socks4a?|socks5(-hostname)?|resolve|connect-to|next)(=|$)/;
 // 短いオプションの束（-sSx …）を左から読み、-x（プロキシ）・-K（設定ファイル）・-:（--next）があれば true。
 // 値を取る文字（-F 等）に当たったら、そこから後ろは値なので読まない（-Ffile=@x の x をプロキシと取り違えない）。
 const CURL_SHORT_WITH_VALUE = new Set(['X', 'H', 'F', 'd', 'T', 'o', 'u', 'A', 'b', 'c', 'e', 'm', 'w']);
 function shortClusterRedirects(t) {
   for (const ch of t.slice(1)) {
-    if (ch === 'x' || ch === 'K' || ch === ':') return true;
+    if (ch === 'x' || ch === 'K' || ch === ':' || ch === 'L') return true;   // -L: リダイレクトに従うと POST 本文が外へ転送される
     if (CURL_SHORT_WITH_VALUE.has(ch)) return false;
   }
   return false;
 }
-function curlOnlyBoxUpload(args) {
+function curlOnlyTo(args, isOkUrl) {
   let urls = 0;
   for (let i = 0; i < args.length; i++) {
     const t = args[i].text;
     if (CURL_REDIRECT_LONG.test(t)) return false;
     if (/^-[^-]/.test(t) && shortClusterRedirects(t)) return false;
-    if (t === '--url') { if (!args[i + 1] || !isBoxUploadUrl(args[i + 1].text)) return false; urls++; i++; continue; }
-    if (t.startsWith('--url=')) { if (!isBoxUploadUrl(t.slice(6))) return false; urls++; continue; }
+    if (t === '--url') { if (!args[i + 1] || !isOkUrl(args[i + 1].text)) return false; urls++; i++; continue; }
+    if (t.startsWith('--url=')) { if (!isOkUrl(t.slice(6))) return false; urls++; continue; }
     if (CURL_VALUE_OPTS.has(t)) { i++; continue; }
     // 短いオプションの束の最後が値を取る文字なら、次の引数はその値（-sSX POST の POST）
     if (/^-[a-zA-Z]{2,}$/.test(t) && CURL_SHORT_WITH_VALUE.has(t[t.length - 1]) &&
         ![...t.slice(1, -1)].some((ch) => CURL_SHORT_WITH_VALUE.has(ch))) { i++; continue; }
     if (t.startsWith('-')) continue;
-    if (!isBoxUploadUrl(t)) return false;
+    if (!isOkUrl(t)) return false;
     urls++;
   }
   return urls > 0;
 }
+function curlOnlyBoxUpload(args) { return curlOnlyTo(args, isBoxUploadUrl); }
 // PowerShell: 値を取るパラメータ（小文字）。省略形や知らないパラメータの後ろの引数は送り先として調べる。
 const PS_VALUE_PARAMS = new Set([
   '-method', '-body', '-infile', '-headers', '-contenttype', '-form', '-outfile', '-websession',
   '-sessionvariable', '-timeoutsec', '-maximumredirection', '-maximumretrycount', '-retryintervalsec',
   '-credential', '-useragent', '-transferencoding', '-token', '-authentication', '-custommethod', '-httpversion',
 ]);
-function psOnlyBoxUpload(args) {
+function psOnlyTo(args, isOkUrl) {
   let urls = 0;
   for (let i = 0; i < args.length; i++) {
     const t = args[i].text;
     if (/^-proxy/i.test(t)) return false;
     const colon = /^(-[a-z]+):(.*)$/i.exec(t);
     if (colon) {
-      if (colon[1].toLowerCase() === '-uri') { if (!isBoxUploadUrl(colon[2])) return false; urls++; }
+      if (colon[1].toLowerCase() === '-uri') { if (!isOkUrl(colon[2])) return false; urls++; }
       continue;
     }
     const lt = t.toLowerCase();
-    if (lt === '-uri') { if (!args[i + 1] || !isBoxUploadUrl(args[i + 1].text)) return false; urls++; i++; continue; }
+    if (lt === '-uri') { if (!args[i + 1] || !isOkUrl(args[i + 1].text)) return false; urls++; i++; continue; }
     if (PS_VALUE_PARAMS.has(lt)) { i++; continue; }
     if (t.startsWith('-')) continue;
-    if (!isBoxUploadUrl(t)) return false;
+    if (!isOkUrl(t)) return false;
     urls++;
   }
   return urls > 0;
 }
+function psOnlyBoxUpload(args) { return psOnlyTo(args, isBoxUploadUrl); }
 function judgeParsed(parsed) {
   for (const pl of parsed.pipelines) {
     for (const sg of pl) {
       for (const k of H.shellVerbIndexes(sg, ['curl'])) {
         const args = H.shellArgsAfter(sg, k);
-        if (curlSends(args) && !curlOnlyBoxUpload(args)) return true;
+        if (curlSends(args) && !curlOnlyBoxUpload(args) && !curlOnlyTo(args, isLoopbackUrl)) return true;
       }
       for (const k of H.shellVerbIndexes(sg, ['wget'])) if (wgetSends(H.shellArgsAfter(sg, k))) return true;
       if (H.shellVerbIndexes(sg, ['mail', 'sendmail', 'mailx', 'send-mailmessage']).length) return true;
       for (const k of H.shellVerbIndexes(sg, ['invoke-webrequest', 'iwr', 'invoke-restmethod', 'irm'])) {
         const args = H.shellArgsAfter(sg, k);
-        if (psWebSends(args) && !psOnlyBoxUpload(args)) return true;
+        if (psWebSends(args) && !psOnlyBoxUpload(args) && !psOnlyTo(args, isLoopbackUrl)) return true;
       }
     }
   }

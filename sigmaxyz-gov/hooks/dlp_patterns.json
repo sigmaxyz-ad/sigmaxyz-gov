@@ -48,14 +48,14 @@
     {
       "name": "anthropic_key",
       "description": "Anthropic API キー",
-      "pattern": "sk-ant-[A-Za-z0-9_\\-]{20,}",
+      "pattern": "(?<![A-Za-z0-9])sk-ant-[A-Za-z0-9_\\-]{20,}",
       "severity": "critical",
       "action": "block"
     },
     {
       "name": "openai_key",
       "description": "OpenAI API キー",
-      "pattern": "sk-(?:proj-)?[A-Za-z0-9_\\-]{20,}",
+      "pattern": "(?<![A-Za-z0-9])sk-(?:proj-)?[A-Za-z0-9_\\-]{20,}",
       "severity": "critical",
       "action": "block"
     },

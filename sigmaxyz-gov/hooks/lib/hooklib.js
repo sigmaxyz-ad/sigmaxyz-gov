@@ -862,7 +862,7 @@ function shellCdsInSegment(sg, ps) {
     else dir = (args.find((a) => a.quoted || !/^-/.test(a.text) || a.text === '-') || {}).text;
     if (dir === undefined || dir === '' || dir === '~') { out.push({ kind: 'to', dir: HOME }); return; }
     if (dir === '-' || dir === '+') { out.push({ kind: 'back' }); return; }
-    if (/[$`*?%]/.test(dir) || /^~[^/\\]/.test(dir)) { out.push({ kind: 'unknown', raw: dir }); return; }
+    if (/[$`*?%]/.test(dir) || /^~[^/\\]/.test(dir)) { out.push({ kind: 'unknown', raw: dir, dirText: dir }); return; }
     out.push({ kind: 'to', dir: expandHome(ps ? dir : fromGitBashPath(dir)) });
   });
   return out;
@@ -887,6 +887,78 @@ function joinCwd(base, rel) {
   return path.resolve(base, rel);
 }
 
+// ---- 同じコマンドの中の変数の代入を追う（2026-12-09・誤検知の削減） -----------------------------------
+// `SP=<一時フォルダ>; cd $SP && echo a > b.md` のように、cd の行き先を変数で組むと、従来は「行き先を判定できない」
+// として確認に回っていた（0.8.8 の確認の約 1 割）。同じコマンドの中の `NAME=値` / `export NAME=値` を拾い、
+// 行き先を**ありうる値の集合**に展開して判定する（どれか 1 つでも危険なら危険とみなす・既存の集合の扱いと同じ）。
+// 展開できるのは次のときだけ。それ以外は従来どおり CWD_UNKNOWN（確認）:
+//   - 代入の値が `$`・バッククォート・グロブ・% を含まない（別の変数の参照だけは、それが展開できれば可）
+//   - コマンド全体に、変数を別の方法で変えるもの（read・for・select・eval・source・declare -n・printf -v・getopts・
+//     mapfile・関数定義など）が無い
+//   - 代入されていない変数は、HOME・USERPROFILE・TEMP・TMP・TMPDIR だけを実行環境の値で展開する
+//   - 展開した結果の組み合わせが 8 通りを超えない
+const VAR_ASSIGN = /^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/;
+const VAR_BREAKERS = new Set(['read', 'select', 'eval', 'source', '.', 'getopts', 'mapfile', 'readarray', 'unset', 'let',
+  'for', 'while', 'until', 'case', 'function', 'declare', 'typeset', 'local', 'readonly', 'trap', 'coproc']);
+function collectShellVars(parsed) {
+  // 変数を別の方法で変えうる構文があれば、展開を使わない（null）。無ければ name -> Set(値) を返す
+  const vars = new Map();
+  for (const pl of parsed.pipelines) {
+    for (const sg of pl) {
+      // コマンドの単語 = 先頭の予約語・NAME=値・export を読み飛ばした最初の単語
+      let k = 0;
+      const record = () => {
+        while (k < sg.length && !sg[k].op && sg[k].exec) {
+          const m = VAR_ASSIGN.exec(sg[k].text);
+          if (!m) break;
+          if (!vars.has(m[1])) vars.set(m[1], new Set());
+          vars.get(m[1]).add(m[2]);
+          k++;
+        }
+      };
+      while (k < sg.length && !sg[k].quoted && SHELL_RESERVED_LEAD.has(sg[k].text)) k++;
+      record();
+      if (sg[k] && sg[k].exec && shellCmdName(sg[k].text) === 'export') { k++; record(); }
+      const verb = sg[k] && sg[k].exec ? shellCmdName(sg[k].text) : '';
+      if (VAR_BREAKERS.has(verb)) return null;
+      if (sg.some((w) => !w.quoted && /^[A-Za-z_][A-Za-z0-9_]*\(\)$/.test(w.text))) return null;      // 関数定義
+      if (verb === 'printf' && sg.some((w) => w.text === '-v')) return null;
+    }
+  }
+  return vars;
+}
+const VAR_ENV_FALLBACK = ['HOME', 'USERPROFILE', 'TEMP', 'TMP', 'TMPDIR'];
+function expandShellVars(text, vars, depth = 0) {
+  // text の中の $NAME / ${NAME} を、ありうる値の集合で置き換えた文字列の配列を返す。できなければ null
+  if (depth > 4) return null;
+  let results = [text];
+  const re = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/;
+  for (let guard = 0; guard < 8; guard++) {
+    const next = [];
+    let changed = false;
+    for (const r of results) {
+      const m = re.exec(r);
+      if (!m) { next.push(r); continue; }
+      changed = true;
+      const name = m[1] || m[2];
+      let values;
+      if (vars.has(name)) values = [...vars.get(name)];
+      else if (VAR_ENV_FALLBACK.includes(name) && (name === 'HOME' ? HOME : process.env[name] || (name === 'USERPROFILE' ? HOME : null))) {
+        values = [name === 'HOME' ? HOME : (process.env[name] || HOME)];
+      } else return null;
+      for (const v of values) {
+        if (/[`*?%]|\$\(/.test(v)) return null;
+        next.push(r.slice(0, m.index) + v + r.slice(m.index + m[0].length));
+      }
+      if (next.length > 8) return null;
+    }
+    results = next;
+    if (!changed) break;
+  }
+  if (results.some((r) => /[$`*?%]/.test(r))) return null;
+  return results;
+}
+
 // 解析結果から、書込み・削除の対象と、その時点でありうる作業フォルダの集合を返す。
 //   targets: [{ text, cwds: string[] }]（cwds に CWD_UNKNOWN が入りうる）
 //   allCwds: コマンド中に現れた全フォルダ（シェル経由 apply_patch の相対パスを解くのに使う）
@@ -898,6 +970,8 @@ function shellWriteTargetsWithCwd(parsed, ps, cwd) {
   let fallback = new Set();
   const targets = [];
   const resolveFrom = joinCwd;
+  let vars;
+  const getVars = () => { if (vars === undefined) vars = ps ? null : collectShellVars(parsed); return vars; };
   parsed.pipelines.forEach((pl, i) => {
     if (i === top) { cur = new Set(seen); fallback = new Set(); }
     else if (i > 0 && pl.sep !== '&&') { for (const c of fallback) cur.add(c); fallback = new Set(); }
@@ -906,8 +980,15 @@ function shellWriteTargetsWithCwd(parsed, ps, cwd) {
       for (const cd of shellCdsInSegment(sg, ps)) {
         let next;
         if (cd.kind === 'back') next = new Set(seen);
-        else if (cd.kind === 'unknown') next = new Set([CWD_UNKNOWN]);
-        else next = new Set([...cur].map((b) => resolveFrom(b, cd.dir)));
+        else {
+          let dirs = null;
+          if (cd.kind === 'unknown' && cd.dirText && getVars()) {
+            const ex = expandShellVars(cd.dirText, getVars());
+            if (ex && !ex.some((d) => d === '' || d === '-' || /^~[^/\\]/.test(d))) dirs = ex.map((d) => expandHome(fromGitBashPath(d)));
+          } else if (cd.kind !== 'unknown') dirs = [cd.dir];
+          if (!dirs) next = new Set([CWD_UNKNOWN]);
+          else { next = new Set(); for (const b of cur) for (const d of dirs) next.add(resolveFrom(b, d)); }
+        }
         for (const c of cur) fallback.add(c);
         cur = next;
         for (const c of next) seen.add(c);

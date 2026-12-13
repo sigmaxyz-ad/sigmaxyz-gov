@@ -45,12 +45,33 @@ function collectValues(obj, keyRe, out = [], depth = 0) {
   }
   return out;
 }
+// 2026-12-14: 「この Slack コネクタは社内のワークスペースにしかつながらない」と宣言する組織設定（既定は空＝挙動は変わらない）。
+//   無人の定期実行（AD シェルパの問い合わせ下書き・日次配信など）が社内チャンネルへ投稿するたびにここで止まり、
+//   誰も承認しないまま放置されていた（12/8・12/11・12/13 の回）。この種の停止は AD に限らず、gov が入った全員で起きうる。
+//   判定の単位は**コネクタ（MCP サーバー）**であって Slack 全体ではない。Slack は 1 人が複数のワークスペース
+//   （他社の Slack を含む）に入れるので、「Slack なら社内」とはみなせない。社内のワークスペース専用だと管理者が
+//   確かめたコネクタの名前（ツール名の mcp__<名前>__ の部分。claude.ai のコネクタは UUID のこともある）を並べる。
+//   与え方: policy の guards['external-write'].slackInternalServers（配列）、または env GOV_EXTERNAL_WRITE_SLACK_INTERNAL_SERVERS（カンマ区切り）
+//   - 一致はサーバー名の完全一致だけ（部分一致・ワイルドカードは無い）。並べたコネクタの送信・投稿・予約送信の確認を省く
+//   - 並べていない Slack コネクタ（個人で足した公式の Slack MCP・他社のワークスペース）は今までどおり確認
+//   - 前提が崩れたら（そのコネクタで他のワークスペースにもつなげるようになった・Slack Connect を使い始めた）、外す
+//   - 秘密情報の検知（dlp-scan）は別のフックで、Slack への投稿でも今までどおり止まる
+const MCP_SERVER = /^mcp__(.+?)__/;
+function slackServerDeclaredInternal(name) {
+  const m = MCP_SERVER.exec(name || '');
+  if (!m) return false;
+  const fromPolicy = H.guardParam('external-write', 'slackInternalServers', []);
+  const fromEnv = String(process.env.GOV_EXTERNAL_WRITE_SLACK_INTERNAL_SERVERS || '').split(',');
+  const list = (Array.isArray(fromPolicy) ? fromPolicy : []).concat(fromEnv)
+    .map((s) => String(s).trim()).filter((s) => s && !/[*?]/.test(s));
+  return list.includes(m[1]);
+}
 function toolNeedsConfirm(name, input) {
   if (!name || DESKTOP_INTERNAL_TOOL.test(name)) return false;
   const verb = name.replace(/^mcp__.*?__/, '');
   if (/slack/i.test(name)) {
     if (/draft/i.test(verb)) return false;
-    if (/(send|post|schedule)/i.test(verb)) return true;
+    if (/(send|post|schedule)/i.test(verb)) return !slackServerDeclaredInternal(name);
   }
   if (/box/i.test(name) && /(shared_link|collaboration)/i.test(verb)) {
     if (/^(list|get|search|read)_/i.test(verb)) return false;

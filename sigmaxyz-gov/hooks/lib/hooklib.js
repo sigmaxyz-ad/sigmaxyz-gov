@@ -959,6 +959,19 @@ function expandShellVars(text, vars, depth = 0) {
   return results;
 }
 
+// pipeline が 1 つのコマンドだけで、それが exit / return（PowerShell は throw も）なら true。
+// 引用符で包んだ語・リダイレクト・パイプを含むものは false（終わるとは言い切らない）。
+const SHELL_TERMINATORS = new Set(['exit', 'return']);
+function shellPipelineTerminates(pl, ps) {
+  if (!pl || pl.length !== 1) return false;
+  const sg = pl[0];
+  if (!sg.length || sg.some((w) => w.op)) return false;
+  const head = sg[0];
+  if (head.quoted) return false;
+  const name = shellCmdName(head.text);
+  return SHELL_TERMINATORS.has(name) || (!!ps && name === 'throw');
+}
+
 // 解析結果から、書込み・削除の対象と、その時点でありうる作業フォルダの集合を返す。
 //   targets: [{ text, cwds: string[] }]（cwds に CWD_UNKNOWN が入りうる）
 //   allCwds: コマンド中に現れた全フォルダ（シェル経由 apply_patch の相対パスを解くのに使う）
@@ -974,6 +987,9 @@ function shellWriteTargetsWithCwd(parsed, ps, cwd) {
   const getVars = () => { if (vars === undefined) vars = ps ? null : collectShellVars(parsed); return vars; };
   parsed.pipelines.forEach((pl, i) => {
     if (i === top) { cur = new Set(seen); fallback = new Set(); }
+    // `cd X || exit 1` のように、失敗側が exit / return だけなら、失敗した道はそこで終わる。
+    // 次の行へ進むのは cd に成功した道だけなので、cd の前のフォルダを戻さない（予定タスクの誤検知・ws-mokuda 12/14）。
+    else if (i > 0 && pl.sep === '||' && shellPipelineTerminates(pl, ps)) { fallback = new Set(); }
     else if (i > 0 && pl.sep !== '&&') { for (const c of fallback) cur.add(c); fallback = new Set(); }
     const before = cur;
     for (const sg of pl) {

@@ -156,6 +156,42 @@ const LOOPBACK_URL =
 function isLoopbackUrl(s) {
   return LOOPBACK_URL.test(String(s));
 }
+// 2026-12-14: 「この送り先は社内送信だ」と宣言する組織設定（既定の一覧 DEFAULT_INTERNAL_HOSTS に足す）。
+//   無人の定期実行が自前のサーバーへ受け取りの合図（ack の POST）を送るたびにここで止まり、誰も承認しないまま
+//   放置されていた（media.adsherpa.dev への週次の ack）。自社のドメインへの送信は社外への書き込みではなく社内送信。
+//   Slack コネクタの宣言（上）と同じ考え方で、社内のドメイン・ホスト名を並べる。
+//   与え方: policy の guards['external-write'].internalHosts（配列）、または env GOV_EXTERNAL_WRITE_INTERNAL_HOSTS（カンマ区切り）
+//   - `media.adsherpa.dev` … そのホストだけ（完全一致）
+//   - `.adsherpa.dev` … そのドメインと配下のすべてのホスト（自社で管理しているドメインにだけ使う）
+//   - `*` を含む項目・形の崩れた項目は無視。大文字小文字は区別しない
+//   - https だけ（:443 は可・ほかのポートは確認）。Box・ループバックと同じ狭い形で、`@`・`\`・空白・非 ASCII は通さない
+//   - 送り先になりうる引数が **すべて** 社内の送り先のときだけ確認を省く（-L・-x・--resolve 等が付けば確認）
+//   - 前提が崩れたら（そのドメインを社外の人が管理するようになった・中身を外へ転送するようになった）、外す
+//   - 秘密情報の検知（dlp-scan）は別のフックで、今までどおり止まる
+const INTERNAL_HOST_URL =
+  /^https:\/\/([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)(?::443)?(?:\/[A-Za-z0-9._~!$&'()*+,;=:%\/-]*)?(?:\?[A-Za-z0-9._~!$&'()*+,;=:%\/?-]*)?$/i;
+// 2026-12-14: 自社の送り先の既定（組織設定が無くても全員に効く）は、**自社のドメインだけ**にする。
+//   - .sigmaxyz.com（X-point の t4・t6・検証の tt4・tt6 を含む）・.sigmaxyz.info・.adsherpa.dev
+//   - SaaS の自社テナント用のホスト（sigmaxyz.slack.com・sigmaxyz.app.box.com 等）は**入れない**。
+//     Slack の Web API はワークスペースのサブドメイン経由でも他のワークスペースのトークンで呼べるなど、
+//     ホスト名だけでは宛先のテナントが決まらないことがあり、他社のアカウントへの送信を止められなくなる（#341 レビュー）。
+//     宛先が固定されると確かめたホストだけ、組織設定（下の internalHosts）で足す。
+//   - 全社共通のホスト（chatgpt.com・claude.ai・mail.google.com・slack.com 等）も入れない。
+const DEFAULT_INTERNAL_HOSTS = ['.sigmaxyz.com', '.sigmaxyz.info', '.adsherpa.dev'];
+const HOST_NAME = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+function declaredInternalHosts() {
+  const fromPolicy = H.guardParam('external-write', 'internalHosts', []);
+  const fromEnv = String(process.env.GOV_EXTERNAL_WRITE_INTERNAL_HOSTS || '').split(',');
+  return DEFAULT_INTERNAL_HOSTS.concat(Array.isArray(fromPolicy) ? fromPolicy : [], fromEnv)
+    .map((s) => String(s).trim().toLowerCase())
+    .filter((s) => HOST_NAME.test(s.startsWith('.') ? s.slice(1) : s));
+}
+function isInternalHostUrl(s) {
+  const m = INTERNAL_HOST_URL.exec(String(s));
+  if (!m) return false;
+  const host = m[1].toLowerCase();
+  return declaredInternalHosts().some((d) => (d.startsWith('.') ? host === d.slice(1) || host.endsWith(d) : host === d));
+}
 // 値を1つ取る curl のオプション（値は送り先ではないので飛ばす）。ここに無いオプションの後ろの引数は送り先として調べる。
 const CURL_VALUE_OPTS = new Set([
   '-X', '--request', '-H', '--header', '-F', '--form', '--form-string', '-d', '--data', '--data-raw',
@@ -225,13 +261,15 @@ function judgeParsed(parsed) {
     for (const sg of pl) {
       for (const k of H.shellVerbIndexes(sg, ['curl'])) {
         const args = H.shellArgsAfter(sg, k);
-        if (curlSends(args) && !curlOnlyBoxUpload(args) && !curlOnlyTo(args, isLoopbackUrl)) return true;
+        if (curlSends(args) && !curlOnlyBoxUpload(args) && !curlOnlyTo(args, isLoopbackUrl) &&
+            !curlOnlyTo(args, isInternalHostUrl)) return true;
       }
       for (const k of H.shellVerbIndexes(sg, ['wget'])) if (wgetSends(H.shellArgsAfter(sg, k))) return true;
       if (H.shellVerbIndexes(sg, ['mail', 'sendmail', 'mailx', 'send-mailmessage']).length) return true;
       for (const k of H.shellVerbIndexes(sg, ['invoke-webrequest', 'iwr', 'invoke-restmethod', 'irm'])) {
         const args = H.shellArgsAfter(sg, k);
-        if (psWebSends(args) && !psOnlyBoxUpload(args) && !psOnlyTo(args, isLoopbackUrl)) return true;
+        if (psWebSends(args) && !psOnlyBoxUpload(args) && !psOnlyTo(args, isLoopbackUrl) &&
+            !psOnlyTo(args, isInternalHostUrl)) return true;
       }
     }
   }
